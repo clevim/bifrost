@@ -1,0 +1,11 @@
+[package]
+name = "bifrost-core"
+description = "Tipos, protocolo de sinalização, cifra ponta a ponta e árvore de espectadores do Bifrost"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
