@@ -340,7 +340,7 @@ impl Drop for Transmissor {
 }
 
 /// Decide o IP do candidato host: o configurado, o do bind, ou o da rota padrão.
-fn endereco_host(local: SocketAddr, ip: Option<IpAddr>) -> std::io::Result<SocketAddr> {
+pub(crate) fn endereco_host(local: SocketAddr, ip: Option<IpAddr>) -> std::io::Result<SocketAddr> {
     if let Some(ip) = ip {
         return Ok(SocketAddr::new(ip, local.port()));
     }

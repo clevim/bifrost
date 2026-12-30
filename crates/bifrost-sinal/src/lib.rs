@@ -8,16 +8,21 @@
 //! - [`emissor::Emissor`]: liga o WebSocket ao [`Transmissor`](bifrost_media::Transmissor):
 //!   entra como emissor, responde as ofertas dos espectadores, troca candidatos,
 //!   repassa pedidos de quadro-chave e reconecta sozinho.
+//! - [`espectador::Espectador`]: quem assiste pelo app: entra como espectador, lista as
+//!   transmissões no ar (uma sala pode ter várias) e, para cada uma que o app abrir,
+//!   liga um [`Receptor`](bifrost_media::receptor::Receptor) ao emissor pelo servidor.
 //!
 //! Tudo roda em tokio (o app chama dentro de um runtime).
 
 pub mod api;
 pub mod cliente;
 pub mod emissor;
+pub mod espectador;
 
 pub use api::{Api, ConviteGerado, SalaCriada};
 pub use cliente::{ClienteSinal, Entrada};
 pub use emissor::{ConfigEmissor, Emissor, EventoEmissor};
+pub use espectador::{Assistindo, ConfigEspectador, Espectador, EventoEspectador};
 
 use bifrost_core::proto::Papel;
 
@@ -44,6 +49,12 @@ pub enum ErroSinal {
     Inesperado(String),
     #[error("JSON: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("ainda fora da sala")]
+    ForaDaSala,
+    #[error("a transmissão {0} não está no ar")]
+    SemTransmissao(bifrost_core::proto::PeerId),
+    #[error("mídia: {0}")]
+    Midia(String),
 }
 
 impl From<tokio_tungstenite::tungstenite::Error> for ErroSinal {

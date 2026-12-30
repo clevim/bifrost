@@ -8,7 +8,12 @@
 //!
 //! Opções: `--servidor URL` (padrão `http://127.0.0.1:8090`), `--udp IP:PORTA`
 //! (padrão `0.0.0.0:0`), `--hardware` (usa o melhor codificador da máquina em vez do
-//! x264). Pelo Cloudflare Access: `BIFROST_CF_ID` e `BIFROST_CF_SEGREDO` (service token).
+//! x264), `--nome NOME`, `--tamanho 1280x720`, `--frequencia HZ` (do seno de teste).
+//! Pelo Cloudflare Access: `BIFROST_CF_ID` e `BIFROST_CF_SEGREDO` (service token).
+//!
+//! Várias transmissões na mesma sala: o primeiro emissor imprime a linha para os
+//! outros (`--sala SALA --convite CONVITE_DE_EMISSOR`), que entram nela em vez de
+//! criar outra.
 
 use std::sync::Arc;
 
@@ -24,12 +29,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut servidor = "http://127.0.0.1:8090".to_string();
     let mut udp = "0.0.0.0:0".to_string();
     let mut hardware = false;
+    let mut nome = "teste".to_string();
+    let mut tamanho = (1280u32, 720u32);
+    let mut frequencia = 440.0f64;
+    let mut sala_existente: Option<(String, String)> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--servidor" => servidor = args.next().ok_or("falta a URL")?,
             "--udp" => udp = args.next().ok_or("falta IP:PORTA")?,
             "--hardware" => hardware = true,
+            "--nome" => nome = args.next().ok_or("falta o nome")?,
+            "--tamanho" => {
+                let t = args.next().ok_or("falta LARGURAxALTURA")?;
+                let (l, a) = t.split_once('x').ok_or("tamanho é LARGURAxALTURA")?;
+                tamanho = (l.parse()?, a.parse()?);
+            }
+            "--frequencia" => frequencia = args.next().ok_or("falta a frequência")?.parse()?,
+            "--sala" => {
+                let s = args.next().ok_or("falta a sala")?;
+                sala_existente = Some((s, String::new()));
+            }
+            "--convite" => {
+                let c = args.next().ok_or("falta o convite")?;
+                let s = sala_existente
+                    .take()
+                    .map(|(s, _)| s)
+                    .ok_or("--sala vem antes")?;
+                sala_existente = Some((s, c));
+            }
             outro => return Err(format!("argumento desconhecido: {outro}").into()),
         }
     }
@@ -43,18 +71,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let api = Api::nova(con.clone())?;
-    let sala = api.criar_sala().await?;
-    let link = api.link_espectador(&sala.sala, &sala.convite_espectador)?;
-    println!("\nLink de quem assiste:\n\n  {link}\n");
+    let (sala, convite_emissor, criou) = match sala_existente {
+        Some((s, c)) if !c.is_empty() => (s, c, false),
+        Some(_) => return Err("--sala precisa de --convite".into()),
+        None => {
+            let s = api.criar_sala().await?;
+            let link = api.link_espectador(&s.sala, &s.convite_espectador)?;
+            println!("\nLink de quem assiste:\n\n  {link}\n");
+            println!(
+                "Para transmitir junto (outra tela na mesma sala):\n\n  \
+                 --sala {} --convite {}\n",
+                s.sala, s.convite_emissor
+            );
+            (s.sala, s.convite_emissor, true)
+        }
+    };
 
     let (pipeline, rx) = Pipeline::iniciar(ConfigPipeline {
         video: Some(FonteVideo::Teste {
-            largura: 1280,
-            altura: 720,
+            largura: tamanho.0,
+            altura: tamanho.1,
             fps: 30,
             padrao: "ball".into(),
         }),
-        audio: Some(FonteAudio::Teste { frequencia: 440.0 }),
+        audio: Some(FonteAudio::Teste { frequencia }),
         codificador: (!hardware).then_some(Codificador::X264),
         bitrate_kbps: 4000,
         ..Default::default()
@@ -72,9 +112,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ConfigEmissor {
             conexao: con,
             entrada: Entrada {
-                sala: sala.sala.clone(),
-                convite: sala.convite_emissor.clone(),
-                nome: "teste".into(),
+                sala: sala.clone(),
+                convite: convite_emissor,
+                nome,
                 upload_kbps: None,
                 ajuda_transmitir: false,
             },
@@ -93,7 +133,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ = tokio::signal::ctrl_c() => {
                 println!("saindo…");
                 emissor.sair().await;
-                let _ = api.encerrar_sala(&sala.sala).await;
+                if criou {
+                    let _ = api.encerrar_sala(&sala).await;
+                }
                 break;
             }
         }

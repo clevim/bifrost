@@ -1,4 +1,5 @@
-// Página de quem assiste: entra na sala pelo WebSocket do bifrost-server, faz a
+// Página de quem assiste: entra na sala pelo WebSocket do bifrost-server, lista as
+// transmissões no ar (uma sala pode ter várias) e, para cada uma aberta, faz uma
 // oferta WebRTC (recvonly: vídeo H.264 + áudio Opus estéreo + microfone) ao emissor
 // e toca o que chega, P2P. Reconecta sozinha.
 "use strict";
@@ -13,7 +14,21 @@
   const TRAVADO_MS = 10000;         // sem bytes por isso = refaz a conexão
   const SEM_QUADRO_MS = 3000;       // conectado sem quadro = pede quadro-chave
   const ESPERA_MAX_MS = 15000;      // espera máxima entre reconexões
+  const AVISO_MS = 8000;            // a faixa de aviso some sozinha
   const RECUSAS_DEFINITIVAS = ["convite inválido", "sala encerrada", "sala inválida", "login necessário"];
+
+  const CORES = ["#ff7a7a", "#ffc56b", "#7fe0a0", "#5ec4ff", "#a68bff"];
+  const cor = (id) => CORES[[...String(id)].reduce((a, c) => a + c.charCodeAt(0), 0) % CORES.length];
+
+  const ICONE = {
+    som: '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 4.7a.7.7 0 0 0-1.2-.5L6.4 7.6a1.4 1.4 0 0 1-1 .4H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.4a1.4 1.4 0 0 1 1 .4l3.4 3.4a.7.7 0 0 0 1.2-.5z"/><path d="M16 9a5 5 0 0 1 0 6"/><path d="M19.4 18.4a9 9 0 0 0 0-12.8"/></svg>',
+    mudo: '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 4.7a.7.7 0 0 0-1.2-.5L6.4 7.6a1.4 1.4 0 0 1-1 .4H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.4a1.4 1.4 0 0 1 1 .4l3.4 3.4a.7.7 0 0 0 1.2-.5z"/><path d="m22 9-6 6m0-6 6 6"/></svg>',
+    cheia: '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3m8 0h3a2 2 0 0 0 2-2v-3"/></svg>',
+    x: '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>',
+    destaque: '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg>',
+    solo: '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3"/></svg>',
+    tela: '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 3H4a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-3M8 21h8m-4-4v4M17 8l5-5m-5 0h5v5"/></svg>',
+  };
 
   // ---------- Estado ----------
   const est = {
@@ -23,68 +38,190 @@
     ws: null,
     eu: null,
     stun: [],
-    emissor: null,          // { id, nome }
-    rota: null,             // rota que o servidor deu
-    pessoas: new Map(),     // id -> { nome, papel }
-    pc: null,
-    alvo: undefined,        // PeerId do outro lado (null = repasse)
-    candidatosPendentes: [],   // nossos, antes da oferta sair
-    remotosPendentes: [],      // do outro lado, antes do answer
+    pessoas: new Map(),    // id -> { nome, papel }
+    noAr: new Map(),       // emissor -> { nome, desde }
+    rotas: new Map(),      // emissor -> rota (rota_de)
+    rotaAntiga: null,      // `rota` sem emissor (servidor de um emissor só)
+    telas: new Map(),      // emissor -> tela aberta
+    fechadas: new Set(),   // fechadas pela pessoa (não reabrem sozinhas)
+    reabrir: new Set(),    // abertas antes de a conexão cair
+    destaque: null,
     tentativas: 0,
     parado: false,
     timers: {},
-    anterior: {},
-    ultimoBytes: 0,
-    ultimoProgresso: 0,
-    conectadoEm: 0,
-    pediuChaveEm: 0,
-    resumo: { kbps: 0, rtt: null, perda: 0 },
-    motivo: null,           // por que a última conexão caiu (para o aviso)
+    motivo: null,
+    som: null,             // AudioContext (para o VU)
   };
+
+  // ---------- Utilidades ----------
+  function el(tag, classe, texto) {
+    const e = document.createElement(tag);
+    if (classe) e.className = classe;
+    if (texto !== undefined) e.textContent = texto;
+    return e;
+  }
+  function bola(id, nome) {
+    const b = el("span", "bola", (String(nome || "?").trim()[0] || "?").toUpperCase());
+    b.style.setProperty("--cor", cor(id));
+    return b;
+  }
+  function limparTimer(dono, nome) {
+    if (dono.timers[nome]) {
+      clearTimeout(dono.timers[nome]);
+      clearInterval(dono.timers[nome]);
+      dono.timers[nome] = 0;
+    }
+  }
+  function mbps(kbps) {
+    return kbps >= 1000 ? `${(kbps / 1000).toFixed(1)} Mbps` : `${Math.round(kbps)} kbps`;
+  }
 
   // ---------- Interface ----------
   function estado(texto, tipo) {
     const e = $("estado");
     e.textContent = texto;
-    e.dataset.tipo = tipo || "neutro";
+    e.className = tipo === "ok" ? "ok" : tipo === "erro" ? "ruim" : "";
+    mostrarMeu();
   }
+  let avisoTimer = 0;
   function aviso(texto) {
     const a = $("aviso");
-    if (texto) {
-      $("aviso-texto").textContent = texto;
-      a.classList.remove("some");
-    } else {
-      a.classList.add("some");
-    }
+    clearTimeout(avisoTimer);
+    if (!texto) { a.hidden = true; return; }
+    a.textContent = texto;
+    a.hidden = false;
+    avisoTimer = setTimeout(() => { a.hidden = true; }, AVISO_MS);
   }
   function erroEntrada(texto) {
     const e = $("erro-entrada");
     e.textContent = texto || "";
     e.hidden = !texto;
   }
-  function mostrarPublico() {
-    let n = 0;
-    for (const p of est.pessoas.values()) if (p.papel === "espectador") n++;
-    if (est.eu !== null) n++; // eu
-    const el = $("publico");
-    el.hidden = est.eu === null;
-    el.textContent = n === 1 ? "1 assistindo" : `${n} assistindo`;
-    $("titulo-transmissao").textContent = est.emissor ? `Transmissão de ${est.emissor.nome}` : "";
+  function mostrarMeu() {
+    const partes = [];
+    if (est.eu !== null) {
+      let n = 1;
+      for (const p of est.pessoas.values()) if (p.papel === "espectador") n++;
+      partes.push(n === 1 ? "1 assistindo" : `${n} assistindo`);
+      const abertas = [...est.telas.values()].filter((t) => t.conectada).length;
+      if (abertas) partes.push(abertas === 1 ? "1 tela aberta" : `${abertas} telas abertas`);
+    }
+    const meu = $("meu");
+    const e = $("estado");
+    meu.textContent = "";
+    if (partes.length) meu.append(partes.join(" · "), " · ");
+    meu.append(e);
+    document.body.classList.toggle("aoVivo", [...est.telas.values()].some((t) => t.conectada));
   }
 
-  const linhasEstat = {};
-  function estat(chave, valor) {
-    let dd = linhasEstat[chave];
-    if (!dd) {
-      const div = document.createElement("div");
-      const dt = document.createElement("dt");
-      dd = document.createElement("dd");
-      dt.textContent = chave;
-      div.append(dt, dd);
-      $("lista-estatisticas").append(div);
-      linhasEstat[chave] = dd;
+  function transicao(f) {
+    if (document.startViewTransition && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      document.startViewTransition(f);
+    } else f();
+  }
+
+  /** Lista "Ao vivo" e "Na sala", e o palco vazio. */
+  function desenharMenu() {
+    const lista = $("lista-aovivo");
+    lista.textContent = "";
+    const emissores = [...est.noAr.keys()].sort((a, b) => a - b);
+    $("cont-aovivo").textContent = String(emissores.length);
+    if (!emissores.length) lista.append(el("p", "apagado nada", "Ninguém transmitindo."));
+    for (const id of emissores) {
+      const info = est.noAr.get(id);
+      const b = el("button", "fonte" + (Date.now() - info.desde < 1000 ? " novo" : ""));
+      b.type = "button";
+      b.style.setProperty("--cor", cor(id));
+      b.dataset.emissor = String(id);
+      b.setAttribute("aria-pressed", String(est.telas.has(id)));
+      b.title = est.telas.has(id) ? `Fechar ${info.nome}` : `Assistir ${info.nome}`;
+      const bl = bola(id, info.nome);
+      bl.innerHTML = ICONE.tela;
+      b.append(bl, el("b", "", info.nome));
+      const t = est.telas.get(id);
+      b.append(el("small", "num", t && t.altura ? `${t.altura}p` : t ? "…" : "assistir"));
+      b.append(el("span", "vivo"));
+      b.addEventListener("click", () => {
+        if (est.telas.has(id)) fecharTela(id, true);
+        else { est.fechadas.delete(id); abrirTela(id); }
+      });
+      lista.append(b);
     }
-    dd.textContent = valor;
+
+    const sala = $("lista-sala");
+    sala.textContent = "";
+    const gente = [];
+    if (est.eu !== null) gente.push([est.eu, { nome: est.nome, papel: "espectador" }]);
+    for (const [id, p] of [...est.pessoas.entries()].sort((a, b) => a[0] - b[0])) gente.push([id, p]);
+    $("cont-sala").textContent = String(gente.length);
+    for (const [id, p] of gente) {
+      const li = el("li");
+      li.append(bola(id, p.nome), el("span", "nome", p.nome));
+      if (id === est.eu) li.append(el("span", "voce", "você"));
+      else if (p.papel === "emissor") li.append(el("span", "papel", "transmitindo"));
+      sala.append(li);
+    }
+    desenharVazio();
+  }
+
+  function desenharVazio() {
+    const grade = $("grade");
+    let vazio = grade.querySelector(".vazio");
+    if (est.telas.size) { if (vazio) vazio.remove(); return; }
+    if (!vazio) { vazio = el("div", "vazio"); grade.append(vazio); }
+    vazio.textContent = "";
+    const caixa = el("div");
+    const n = est.noAr.size;
+    if (n) {
+      caixa.append(el("h3", "", n === 1 ? "Uma tela no ar" : `${n} telas no ar`));
+      caixa.append(el("p", "", "Clique numa para assistir. Dá para abrir várias ao mesmo tempo."));
+    } else {
+      caixa.append(el("h3", "", "A ponte está vazia"));
+      caixa.append(el("p", "", "Quando alguém compartilhar a tela, ela aparece aqui."));
+    }
+    // Grafo: cada pessoa que transmite, com a tela dela ao lado.
+    const nos = el("div", "nos");
+    for (const [id, info] of [...est.noAr.entries()].sort((a, b) => a[0] - b[0])) {
+      const g = el("div", "grafo");
+      const hub = el("div", "nodo hub");
+      hub.append(bola(id, info.nome), el("b", "", info.nome));
+      const sat = el("button", "nodo sat");
+      sat.type = "button";
+      sat.style.setProperty("--cor", cor(id));
+      sat.title = sat.ariaLabel = `Assistir ${info.nome}`;
+      const bl = el("span", "bola");
+      bl.style.setProperty("--cor", cor(id));
+      bl.innerHTML = ICONE.tela;
+      sat.append(bl, el("small", "num", "ao vivo"));
+      sat.addEventListener("click", () => { est.fechadas.delete(id); abrirTela(id); });
+      g.append(hub, sat);
+      nos.append(g);
+    }
+    caixa.append(nos);
+    vazio.append(caixa);
+  }
+
+  /** Grade: as telas cabem sem rolar; no destaque, uma grande e as outras ao lado. */
+  function arrumarGrade() {
+    const grade = $("grade");
+    const n = est.telas.size;
+    const largura = grade.clientWidth || innerWidth;
+    const altura = grade.clientHeight || innerHeight;
+    let melhor = 1, area = 0;
+    for (let c = 1; c <= Math.max(1, n); c++) {
+      const l = Math.ceil(n / c);
+      const w = largura / c, h = altura / l;
+      const a = Math.min(w, (h * 16) / 9) * Math.min(h, (w * 9) / 16);
+      if (a > area) { area = a; melhor = c; }
+    }
+    grade.style.setProperty("--cols", String(melhor));
+    const dest = est.destaque !== null && est.telas.has(est.destaque) && n > 1;
+    grade.classList.toggle("destaque", dest);
+    grade.style.setProperty("--lado", String(Math.max(1, n - 1)));
+    for (const t of est.telas.values()) {
+      t.el.classList.toggle("dest", dest && t.emissor === est.destaque);
+      t.bDest.setAttribute("aria-pressed", String(dest && t.emissor === est.destaque));
+    }
   }
 
   // ---------- Convite e sala ----------
@@ -125,8 +262,9 @@
     const salaCaminho = m ? m[1] : null;
     const doHash = new URLSearchParams(location.hash.slice(1)).get("c");
     const daBusca = new URLSearchParams(location.search).get("c");
+    const nomeLink = new URLSearchParams(location.hash.slice(1)).get("n");
     let convite = conviteValido(doHash) ? doHash : conviteValido(daBusca) ? daBusca : null;
-    let sala = salaCaminho || (convite ? salaDoConvite(convite) : null);
+    const sala = salaCaminho || (convite ? salaDoConvite(convite) : null);
     if (convite && sala) {
       // Tira o convite da barra de endereço (e do histórico); guarda só nesta aba.
       try { sessionStorage.setItem("bifrost.convite." + sala, convite); } catch (_) {}
@@ -135,7 +273,7 @@
       try { convite = sessionStorage.getItem("bifrost.convite." + sala); } catch (_) {}
       if (!conviteValido(convite)) convite = null;
     }
-    return { sala, convite };
+    return { sala, convite, nomeLink };
   }
 
   // ---------- WebSocket ----------
@@ -143,18 +281,10 @@
     if (est.ws && est.ws.readyState === WebSocket.OPEN) est.ws.send(JSON.stringify(m));
   }
 
-  function limparTimer(nome) {
-    if (est.timers[nome]) {
-      clearTimeout(est.timers[nome]);
-      clearInterval(est.timers[nome]);
-      est.timers[nome] = 0;
-    }
-  }
-
   function conectar() {
     if (est.parado) return;
-    limparTimer("reconectar");
-    estado(est.tentativas ? "reconectando…" : "conectando…", "alerta");
+    limparTimer(est, "reconectar");
+    estado(est.tentativas ? "reconectando…" : "conectando…");
     const url = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws";
     let ws;
     try {
@@ -184,14 +314,17 @@
     ws.onclose = (ev) => {
       if (est.ws !== ws) return;
       est.ws = null;
-      limparTimer("ping");
-      limparTimer("estatServidor");
-      fecharPc();
+      limparTimer(est, "ping");
+      limparTimer(est, "estatServidor");
+      // Quem estava aberto reabre quando a transmissão voltar.
+      for (const id of est.telas.keys()) est.reabrir.add(id);
+      for (const id of [...est.telas.keys()]) fecharTela(id, false);
       est.eu = null;
-      est.emissor = null;
-      est.rota = null;
       est.pessoas.clear();
-      mostrarPublico();
+      est.noAr.clear();
+      est.rotas.clear();
+      est.rotaAntiga = null;
+      desenharMenu();
       const motivo = est.motivo || ev.reason || "conexão caiu";
       est.motivo = null;
       if (!est.parado) agendarReconexao(motivo);
@@ -202,22 +335,38 @@
     est.tentativas++;
     const espera = Math.min(1000 * 2 ** Math.min(est.tentativas - 1, 4), ESPERA_MAX_MS);
     estado("sem conexão", "erro");
-    aviso(`${motivo}. Tentando de novo em ${Math.round(espera / 1000)} s…`);
+    aviso(`${motivo[0].toUpperCase()}${motivo.slice(1)}. Tentando de novo em ${Math.round(espera / 1000)} s…`);
     est.timers.reconectar = setTimeout(conectar, espera);
   }
 
   function parar(motivo) {
     est.parado = true;
-    limparTimer("reconectar");
-    fecharPc();
+    limparTimer(est, "reconectar");
+    for (const id of [...est.telas.keys()]) fecharTela(id, false);
     if (est.ws) { const w = est.ws; est.ws = null; w.close(1000); }
     estado("fora da sala", "erro");
-    // Volta para a entrada mostrando o motivo.
-    $("tela-palco").hidden = true;
+    $("tela-sala").hidden = true;
     $("tela-entrada").hidden = false;
     $("bloco-convite").hidden = false;
     $("botao-entrar").disabled = false;
     erroEntrada(motivo);
+  }
+
+  function noAr(emissor, nome) {
+    if (!est.noAr.has(emissor)) est.noAr.set(emissor, { nome: String(nome || ""), desde: Date.now() });
+    desenharMenu();
+    // Reabre o que estava aberto antes da queda; com uma tela só no ar (e nada
+    // fechado à mão), abre sozinha.
+    if (est.reabrir.has(emissor)) { est.reabrir.delete(emissor); abrirTela(emissor); }
+    else if (est.noAr.size === 1 && !est.telas.size && !est.fechadas.size) abrirTela(emissor);
+  }
+
+  function foraDoAr(emissor) {
+    if (!est.noAr.delete(emissor)) return;
+    est.rotas.delete(emissor);
+    if (est.telas.has(emissor)) aviso(`${est.telas.get(emissor).nome} parou de transmitir.`);
+    fecharTela(emissor, false);
+    desenharMenu();
   }
 
   function tratar(m) {
@@ -226,106 +375,241 @@
         est.eu = m.voce;
         est.stun = Array.isArray(m.stun) ? m.stun.filter((s) => typeof s === "string" && s.startsWith("stun:")) : [];
         est.tentativas = 0;
-        estado("na sala", "neutro");
-        aviso("Esperando quem transmite…");
-        mostrarPublico();
-        limparTimer("ping");
+        estado("na sala");
+        aviso(null);
+        desenharMenu();
+        limparTimer(est, "ping");
         est.timers.ping = setInterval(() => enviar({ t: "ping" }), PING_MS);
-        limparTimer("estatServidor");
+        limparTimer(est, "estatServidor");
         est.timers.estatServidor = setInterval(estatisticaServidor, ESTATISTICA_MS);
         break;
       case "recusado": {
         const motivo = String(m.motivo || "recusado");
         if (est.eu === null) {
           if (RECUSAS_DEFINITIVAS.includes(motivo)) parar(`Não deu para entrar: ${motivo}.`);
-          else est.motivo = `Não deu para entrar (${motivo})`; // ex.: sala cheia; o Close vem e reconecta
+          else est.motivo = `não deu para entrar (${motivo})`; // ex.: sala cheia; o Close vem e reconecta
         } else {
-          // Já na sala (ex.: repasse indisponível): refaz a oferta mais tarde.
+          // Já na sala (ex.: repasse indisponível): refaz as ofertas sem resposta.
           aviso(`Aviso do servidor: ${motivo}`);
-          fecharPc();
-          setTimeout(talvezOfertar, 3000);
+          for (const t of est.telas.values()) if (t.pc && !t.pc.remoteDescription) refazer(t, motivo, 3000);
         }
         break;
       }
       case "entrou":
         est.pessoas.set(m.quem, { nome: String(m.nome || ""), papel: m.papel });
-        if (m.papel === "emissor") {
-          est.emissor = { id: m.quem, nome: String(m.nome || "") };
-          talvezOfertar();
-        }
-        mostrarPublico();
+        // Servidor antigo (sem `no_ar`): emissor que entra está no ar.
+        if (m.papel === "emissor") noAr(m.quem, m.nome);
+        else desenharMenu();
         break;
       case "saiu":
         est.pessoas.delete(m.quem);
-        if (est.emissor && est.emissor.id === m.quem) {
-          est.emissor = null;
-          fecharPc();
-          estado("na sala", "neutro");
-          aviso("Quem transmite saiu. Esperando voltar…");
-        } else if (est.alvo === m.quem) {
-          fecharPc();
-          talvezOfertar();
-        }
-        mostrarPublico();
+        foraDoAr(m.quem);
+        for (const t of est.telas.values()) if (t.alvo === m.quem && t.emissor !== m.quem) refazer(t, "o caminho do vídeo mudou");
+        desenharMenu();
+        break;
+      case "no_ar":
+        noAr(m.emissor, m.nome);
+        break;
+      case "fora_do_ar":
+        foraDoAr(m.emissor);
         break;
       case "rota":
-        est.rota = m.rota;
-        fecharPc();
-        talvezOfertar();
+        est.rotaAntiga = m.rota;
         break;
-      case "sdp":
-        if (est.pc && m.de === est.alvo) respostaRecebida(m.sdp);
+      case "rota_de": {
+        const antes = est.rotas.get(m.emissor);
+        est.rotas.set(m.emissor, m.rota);
+        const t = est.telas.get(m.emissor);
+        if (t && JSON.stringify(antes) !== JSON.stringify(m.rota)) {
+          if (t.pc && t.alvo !== alvoDaRota(t.emissor)) refazer(t, "o caminho do vídeo mudou", 300);
+          else if (!t.pc) talvezOfertar(t);
+        }
         break;
-      case "candidato":
-        if (est.pc && m.de === est.alvo) candidatoRemoto(m.candidato);
+      }
+      case "sdp": {
+        const t = telaDo(m.de);
+        if (t) respostaRecebida(t, m.sdp);
         break;
-      case "filhos":
-      case "pong":
+      }
+      case "candidato": {
+        const t = telaDo(m.de);
+        if (t) candidatoRemoto(t, m.candidato);
+        break;
+      }
       default:
         break;
     }
   }
 
-  // ---------- WebRTC ----------
-  /** Para quem mandar a oferta, pela rota que o servidor deu. */
-  function alvoDaRota() {
-    const r = est.rota;
-    if (r === "direto") return est.emissor ? est.emissor.id : undefined;
-    if (r === "repasse") return null;
-    if (r && typeof r === "object" && r.arvore) return r.arvore.pai;
-    return undefined; // sem rota ainda, ou reserva (não implementada)
+  /** A tela que espera resposta de `de` (`null` = repasse). */
+  function telaDo(de) {
+    for (const t of est.telas.values()) if (t.pc && t.alvo === de) return t;
+    return null;
   }
 
-  function talvezOfertar() {
-    if (est.pc || !est.ws || est.ws.readyState !== WebSocket.OPEN || est.eu === null) return;
-    if (!est.emissor) { aviso("Esperando quem transmite…"); return; }
-    if (est.rota === "reserva") { aviso("Rota de reserva ainda não disponível nesta página."); return; }
-    const alvo = alvoDaRota();
-    if (alvo === undefined) return;
-    ofertar(alvo).catch((e) => {
+  // ---------- Telas (uma por transmissão aberta) ----------
+  function abrirTela(emissor) {
+    if (est.telas.has(emissor) || !est.noAr.has(emissor)) return;
+    const nome = est.noAr.get(emissor).nome;
+    const t = {
+      emissor, nome, pc: null, alvo: undefined, timers: {}, anterior: {},
+      pendentes: [], remotos: [], ultimoBytes: 0, ultimoProgresso: 0, conectadoEm: 0,
+      pediuChaveEm: 0, conectada: false, altura: 0, mudo: false, volume: 1,
+      resumo: { kbps: 0, rtt: null, perda: 0 }, vu: null,
+    };
+    const tile = el("div", "tile parado");
+    tile.style.setProperty("--cor", cor(emissor));
+    tile.dataset.emissor = String(emissor);
+    tile.dataset.quadros = "0";
+    const video = el("video");
+    video.playsInline = true;
+    video.autoplay = true;
+    const mic = el("audio");
+    mic.autoplay = true;
+    const espera = el("div", "espera");
+    const caixa = el("div");
+    caixa.append(el("div", "anel"), el("p", "", "Conectando…"));
+    espera.append(caixa);
+    const barra = el("div", "barra");
+    const med = el("span", "med num", "conectando…");
+    const ctl = el("span", "ctl");
+    ctl.hidden = true;
+    const bMudo = botao("ic bmudo", "Silenciar", ICONE.som);
+    bMudo.setAttribute("aria-pressed", "false");
+    const vol = el("input");
+    vol.type = "range"; vol.min = "0"; vol.max = "100"; vol.step = "1"; vol.value = "100";
+    vol.setAttribute("aria-label", "Volume");
+    const bSolo = botao("ic bsolo", "Ouvir só esta", ICONE.solo, "Ouvir só esta (silencia as outras)");
+    ctl.append(bMudo, vol, bSolo);
+    const bDest = botao("ic bdest", "Destacar", ICONE.destaque, "Destacar (as outras vão para o lado)");
+    bDest.setAttribute("aria-pressed", "false");
+    const bCheia = botao("ic cheia", "Tela cheia", ICONE.cheia);
+    const bX = botao("ic x", "Fechar", ICONE.x);
+    barra.append(el("b", "", nome), med, ctl, bDest, bCheia, bX);
+    const vu = el("div", "vu");
+    vu.setAttribute("aria-hidden", "true");
+    const vuI = el("i");
+    vu.append(vuI);
+    tile.append(video, mic, espera, barra, vu);
+    Object.assign(t, { el: tile, video, mic, med, ctl, bMudo, vol, bDest, vuI, textoEspera: caixa.querySelector("p") });
+
+    bMudo.addEventListener("click", () => somDaTela(t, { mudo: !t.mudo }));
+    vol.addEventListener("input", () => somDaTela(t, { volume: Number(vol.value) / 100, mudo: false }));
+    bSolo.addEventListener("click", () => {
+      for (const o of est.telas.values()) somDaTela(o, { mudo: o !== t });
+    });
+    bDest.addEventListener("click", () => {
+      est.destaque = est.destaque === emissor ? null : emissor;
+      transicao(arrumarGrade);
+    });
+    bCheia.addEventListener("click", () => {
+      if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+      else (tile.requestFullscreen || tile.webkitRequestFullscreen)?.call(tile);
+    });
+    video.addEventListener("dblclick", () => bCheia.click());
+    bX.addEventListener("click", () => fecharTela(emissor, true));
+    let esconder = 0;
+    tile.addEventListener("pointerdown", () => {
+      tile.classList.add("mostrar");
+      clearTimeout(esconder);
+      esconder = setTimeout(() => tile.classList.remove("mostrar"), 3000);
+    });
+
+    est.telas.set(emissor, t);
+    transicao(() => {
+      $("grade").append(tile);
+      desenharVazio();
+      arrumarGrade();
+    });
+    desenharMenu();
+    talvezOfertar(t);
+  }
+
+  function botao(classe, rotulo, icone, titulo) {
+    const b = el("button", classe);
+    b.type = "button";
+    b.setAttribute("aria-label", rotulo);
+    b.title = titulo || rotulo;
+    b.innerHTML = icone;
+    return b;
+  }
+
+  function fecharTela(emissor, pelaPessoa) {
+    const t = est.telas.get(emissor);
+    if (!t) return;
+    if (pelaPessoa) est.fechadas.add(emissor);
+    fecharPc(t);
+    limparTimer(t, "refazer");
+    est.telas.delete(emissor);
+    if (est.destaque === emissor) est.destaque = null;
+    t.video.srcObject = null;
+    t.mic.srcObject = null;
+    if (t.vu) { cancelAnimationFrame(t.vu.pedido); try { t.vu.fonte.disconnect(); } catch (_) {} t.vu = null; }
+    t.el.classList.add("sai");
+    setTimeout(() => {
+      t.el.remove();
+      desenharVazio();
+      arrumarGrade();
+    }, 180);
+    desenharMenu();
+    mostrarMeu();
+  }
+
+  function somDaTela(t, { mudo, volume }) {
+    if (mudo !== undefined) t.mudo = mudo;
+    if (volume !== undefined) t.volume = volume;
+    t.video.muted = t.mic.muted = t.mudo;
+    t.video.volume = t.mic.volume = t.volume;
+    t.bMudo.setAttribute("aria-pressed", String(t.mudo));
+    t.bMudo.setAttribute("aria-label", t.mudo ? "Ligar o som" : "Silenciar");
+    t.bMudo.innerHTML = t.mudo ? ICONE.mudo : ICONE.som;
+    t.vol.value = String(Math.round(t.volume * 100));
+    if (!t.mudo) {
+      t.video.play().catch(() => {});
+      t.mic.play().catch(() => {});
+    }
+  }
+
+  // ---------- WebRTC ----------
+  /** Para quem mandar a oferta, pela rota até este emissor. */
+  function alvoDaRota(emissor) {
+    const r = est.rotas.has(emissor) ? est.rotas.get(emissor) : est.noAr.size <= 1 ? est.rotaAntiga : null;
+    if (r === "repasse") return null;
+    if (r && typeof r === "object" && r.arvore) return r.arvore.pai;
+    return emissor; // direto, ou rota ainda desconhecida
+  }
+
+  function talvezOfertar(t) {
+    if (t.pc || !est.ws || est.ws.readyState !== WebSocket.OPEN || est.eu === null) return;
+    if (!est.noAr.has(t.emissor) || est.telas.get(t.emissor) !== t) return;
+    ofertar(t, alvoDaRota(t.emissor)).catch((e) => {
       console.warn("oferta falhou", e);
-      fecharPc();
-      setTimeout(talvezOfertar, 2000);
+      refazer(t, "a oferta falhou", 2000);
     });
   }
 
-  async function ofertar(alvo) {
-    est.alvo = alvo;
-    est.candidatosPendentes = [];
-    est.remotosPendentes = [];
-    est.anterior = {};
-    est.ultimoBytes = 0;
-    est.conectadoEm = 0;
-    est.ultimoProgresso = performance.now();
-    estado("conectando mídia…", "alerta");
-    aviso("Conectando ao vídeo…");
+  function espera(t, texto) {
+    t.textoEspera.textContent = texto;
+    t.el.classList.add("parado");
+    t.med.textContent = texto.toLowerCase();
+  }
+
+  async function ofertar(t, alvo) {
+    t.alvo = alvo;
+    t.pendentes = [];
+    t.remotos = [];
+    t.anterior = {};
+    t.ultimoBytes = 0;
+    t.conectadoEm = 0;
+    t.ultimoProgresso = performance.now();
+    espera(t, "Conectando…");
 
     const pc = new RTCPeerConnection({
       iceServers: est.stun.length ? [{ urls: est.stun }] : [],
       bundlePolicy: "max-bundle",
       rtcpMuxPolicy: "require",
     });
-    est.pc = pc;
+    t.pc = pc;
     let ofertaEnviada = false;
 
     pc.addTransceiver("video", { direction: "recvonly" });
@@ -340,72 +624,77 @@
       try { if ("playoutDelayHint" in e.receiver) e.receiver.playoutDelayHint = 0; } catch (_) {}
       if (e.track.kind === "video" || audios++ === 0) {
         tela.addTrack(e.track);
-        if ($("video").srcObject !== tela) $("video").srcObject = tela;
-        tocar();
+        if (t.video.srcObject !== tela) t.video.srcObject = tela;
+        if (e.track.kind === "audio") ligarVu(t, e.track);
+        tocar(t);
       } else {
-        $("microfone").srcObject = new MediaStream([e.track]);
+        t.mic.srcObject = new MediaStream([e.track]);
+        t.mic.play().catch(() => {});
       }
     };
     pc.onicecandidate = (e) => {
       if (!e.candidate || !e.candidate.candidate) return;
       const c = { t: "candidato", para: alvo, candidato: e.candidate.candidate };
-      if (ofertaEnviada) enviar(c); else est.candidatosPendentes.push(c);
+      if (ofertaEnviada) enviar(c); else t.pendentes.push(c);
     };
     pc.onconnectionstatechange = () => {
-      if (est.pc !== pc) return;
+      if (t.pc !== pc) return;
       const s = pc.connectionState;
       if (s === "connected") {
-        est.conectadoEm = performance.now();
+        t.conectadoEm = performance.now();
+        t.conectada = true;
+        limparTimer(t, "resposta");
+        t.ctl.hidden = false;
         estado("ao vivo", "ok");
-        aviso(null);
-        limparTimer("resposta");
         window.BifrostParticulas?.assistindo(true);
+        mostrarMeu();
       } else if (s === "failed") {
-        refazer("a conexão de mídia falhou");
+        refazer(t, "a conexão de mídia falhou");
       } else if (s === "disconnected") {
-        estado("instável", "alerta");
-        limparTimer("desconectado");
-        est.timers.desconectado = setTimeout(() => {
-          if (est.pc === pc && pc.connectionState !== "connected") refazer("a conexão de mídia caiu");
+        t.med.textContent = "instável…";
+        limparTimer(t, "desconectado");
+        t.timers.desconectado = setTimeout(() => {
+          if (t.pc === pc && pc.connectionState !== "connected") refazer(t, "a conexão de mídia caiu");
         }, 5000);
       }
     };
+    t.video.onplaying = () => { t.el.classList.remove("parado"); };
 
     const oferta = await pc.createOffer();
     // Sem stereo=1 no SDP de quem recebe, o Chrome mistura o Opus para mono.
     oferta.sdp = oferta.sdp.replace(/useinbandfec=1/g, "useinbandfec=1;stereo=1;sprop-stereo=1");
     await pc.setLocalDescription(oferta);
-    if (est.pc !== pc) return;
+    if (t.pc !== pc) return;
     enviar({ t: "sdp", para: alvo, sdp: pc.localDescription.sdp });
     ofertaEnviada = true;
-    for (const c of est.candidatosPendentes) enviar(c);
-    est.candidatosPendentes = [];
+    for (const c of t.pendentes) enviar(c);
+    t.pendentes = [];
 
-    limparTimer("resposta");
-    est.timers.resposta = setTimeout(() => {
-      if (est.pc === pc && !pc.remoteDescription) refazer("quem transmite não respondeu");
+    limparTimer(t, "resposta");
+    t.timers.resposta = setTimeout(() => {
+      if (t.pc === pc && !pc.remoteDescription) refazer(t, "quem transmite não respondeu");
     }, RESPOSTA_MS);
-    limparTimer("estatisticas");
-    est.timers.estatisticas = setInterval(estatisticas, 1000);
+    limparTimer(t, "estatisticas");
+    t.timers.estatisticas = setInterval(() => estatisticas(t), 1000);
   }
 
-  async function respostaRecebida(sdp) {
-    const pc = est.pc;
+  async function respostaRecebida(t, sdp) {
+    const pc = t.pc;
     if (!pc || pc.signalingState !== "have-local-offer") return;
     try {
       await pc.setRemoteDescription({ type: "answer", sdp });
-      for (const c of est.remotosPendentes) await adicionarCandidato(pc, c);
-      est.remotosPendentes = [];
+      for (const c of t.remotos) await adicionarCandidato(pc, c);
+      t.remotos = [];
     } catch (e) {
       console.warn("answer inválido", e);
-      refazer("resposta inválida");
+      refazer(t, "resposta inválida");
     }
   }
 
-  function candidatoRemoto(c) {
+  function candidatoRemoto(t, c) {
     if (typeof c !== "string" || c.length > 512) return;
-    const pc = est.pc;
-    if (!pc.remoteDescription) est.remotosPendentes.push(c);
+    const pc = t.pc;
+    if (!pc.remoteDescription) t.remotos.push(c);
     else adicionarCandidato(pc, c);
   }
 
@@ -417,139 +706,149 @@
     }
   }
 
-  function fecharPc() {
-    limparTimer("resposta");
-    limparTimer("estatisticas");
-    limparTimer("desconectado");
-    if (est.pc) {
-      const pc = est.pc;
-      est.pc = null;
+  function fecharPc(t) {
+    limparTimer(t, "resposta");
+    limparTimer(t, "estatisticas");
+    limparTimer(t, "desconectado");
+    if (t.pc) {
+      const pc = t.pc;
+      t.pc = null;
       pc.ontrack = pc.onicecandidate = pc.onconnectionstatechange = null;
       pc.close();
     }
-    est.alvo = undefined;
-    window.BifrostParticulas?.assistindo(false);
+    t.alvo = undefined;
+    t.conectada = false;
+    if (![...est.telas.values()].some((o) => o !== t && o.conectada)) {
+      window.BifrostParticulas?.assistindo(false);
+    }
   }
 
-  let refazendo = 0;
-  function refazer(motivo) {
-    fecharPc();
-    estado("reconectando mídia…", "alerta");
-    aviso(`${motivo[0].toUpperCase()}${motivo.slice(1)}. Tentando de novo…`);
-    clearTimeout(refazendo);
-    refazendo = setTimeout(talvezOfertar, 1500);
+  function refazer(t, motivo, ms) {
+    fecharPc(t);
+    espera(t, `${motivo[0].toUpperCase()}${motivo.slice(1)}. Tentando de novo…`);
+    limparTimer(t, "refazer");
+    t.timers.refazer = setTimeout(() => talvezOfertar(t), ms || 1500);
+    mostrarMeu();
   }
 
-  // ---------- Som ----------
-  function tocar() {
-    const v = $("video");
-    const p = v.play();
+  // ---------- Som e VU ----------
+  function tocar(t) {
+    const p = t.video.play();
     if (p && p.catch) {
-      p.then(() => atualizarSom()).catch(() => {
-        // Sem gesto do usuário o navegador só deixa tocar mudo.
-        v.muted = true;
-        v.play().catch(() => {});
-        $("botao-ativar-som").hidden = false;
-        atualizarSom();
+      p.catch(() => {
+        // Sem gesto da pessoa o navegador só deixa tocar mudo.
+        t.video.muted = true;
+        t.video.play().catch(() => {});
+        somDaTela(t, { mudo: true });
+        aviso("O navegador começou sem som. Clique no alto-falante da tela para ouvir.");
       });
     }
   }
-  function atualizarSom() {
-    const v = $("video");
-    const mudo = v.muted || v.volume === 0;
-    $("icone-som").setAttribute("d", mudo
-      ? "M4 9v6h4l5 4V5L8 9H4zm12.6 3 2.7-2.7-1.4-1.4-2.7 2.7-2.7-2.7-1.4 1.4 2.7 2.7-2.7 2.7 1.4 1.4 2.7-2.7 2.7 2.7 1.4-1.4z"
-      : "M4 9v6h4l5 4V5L8 9H4zm11.5 3a4.5 4.5 0 0 0-2.5-4v8a4.5 4.5 0 0 0 2.5-4zM13 3.2v2.1a7 7 0 0 1 0 13.4v2.1a9 9 0 0 0 0-17.6z");
-    $("botao-som").setAttribute("aria-pressed", String(!mudo));
-  }
-  function definirMudo(mudo) {
-    const v = $("video");
-    v.muted = mudo;
-    $("microfone").muted = mudo;
-    if (!mudo) {
-      v.play().catch(() => {});
-      $("microfone").play().catch(() => {});
-      $("botao-ativar-som").hidden = true;
+
+  function ligarVu(t, faixa) {
+    if (!est.som || t.vu) return;
+    try {
+      const fonte = est.som.createMediaStreamSource(new MediaStream([faixa]));
+      const an = est.som.createAnalyser();
+      an.fftSize = 512;
+      fonte.connect(an);
+      const dados = new Float32Array(an.fftSize);
+      t.vu = { fonte, an, pedido: 0 };
+      let ultimo = 0;
+      const passo = (agora) => {
+        if (!t.vu) return;
+        t.vu.pedido = requestAnimationFrame(passo);
+        if (agora - ultimo < 50) return; // 20 Hz basta para o VU
+        ultimo = agora;
+        an.getFloatTimeDomainData(dados);
+        let pico = 0;
+        for (let i = 0; i < dados.length; i++) pico = Math.max(pico, Math.abs(dados[i]));
+        const n = t.mudo ? 0 : Math.min(1, pico * t.volume);
+        t.vuI.style.transform = `scaleY(${n.toFixed(3)})`;
+      };
+      t.vu.pedido = requestAnimationFrame(passo);
+    } catch (e) {
+      console.debug("VU indisponível", e);
     }
-    atualizarSom();
   }
 
   // ---------- Estatísticas ----------
-  async function estatisticas() {
-    const pc = est.pc;
+  async function estatisticas(t) {
+    const pc = t.pc;
     if (!pc) return;
     let s;
     try { s = await pc.getStats(); } catch (_) { return; }
-    if (est.pc !== pc) return;
+    if (t.pc !== pc) return;
     const porId = {};
     s.forEach((r) => { porId[r.id] = r; });
-    let rtt = null, jitter = null, decod = null, bytes = 0, kbpsTotal = 0, perdidos = 0, recebidos = 0;
-    let quadros = null;
+    let rtt = null, bytes = 0, kbpsTotal = 0, perdidos = 0, recebidos = 0, quadros = null, fps = 0, via = "";
     s.forEach((r) => {
       if (r.type === "candidate-pair" && r.state === "succeeded" && (r.nominated || r.selected) && r.currentRoundTripTime !== undefined) {
         rtt = r.currentRoundTripTime * 1000;
         const remoto = porId[r.remoteCandidateId];
-        if (remoto) estat("caminho", remoto.candidateType === "host" ? "rede local" : remoto.candidateType === "relay" ? "relay" : "internet (P2P)");
+        if (remoto) via = remoto.candidateType === "host" ? "rede local" : remoto.candidateType === "relay" ? "relay" : "P2P";
       }
       if (r.type !== "inbound-rtp") return;
       bytes += r.bytesReceived || 0;
       perdidos += r.packetsLost || 0;
       recebidos += r.packetsReceived || 0;
-      const ant = est.anterior[r.id];
+      const ant = t.anterior[r.id];
       const dt = ant ? (r.timestamp - ant.timestamp) / 1000 : 0;
-      const kbps = ant && dt > 0 ? ((r.bytesReceived - ant.bytesReceived) * 8) / dt / 1000 : 0;
-      kbpsTotal += kbps;
+      kbpsTotal += ant && dt > 0 ? ((r.bytesReceived - ant.bytesReceived) * 8) / dt / 1000 : 0;
       if (r.kind === "video") {
-        const codec = porId[r.codecId];
-        estat("vídeo", `${r.frameWidth || "?"}×${r.frameHeight || "?"} · ${Math.round(r.framesPerSecond || 0)} fps`);
-        estat("codec", codec ? codec.mimeType.replace("video/", "") : "?");
-        estat("taxa do vídeo", `${Math.round(kbps)} kbit/s`);
-        estat("quadros perdidos", `${r.framesDropped ?? 0} · travadas ${r.freezeCount ?? 0}`);
-        if (r.jitterBufferEmittedCount) jitter = (r.jitterBufferDelay / r.jitterBufferEmittedCount) * 1000;
-        if (ant && r.framesDecoded > ant.framesDecoded && r.totalDecodeTime !== undefined)
-          decod = ((r.totalDecodeTime - ant.totalDecodeTime) / (r.framesDecoded - ant.framesDecoded)) * 1000;
         quadros = r.framesDecoded || 0;
+        fps = r.framesPerSecond || 0;
+        if (r.frameHeight) t.altura = r.frameHeight;
       }
-      est.anterior[r.id] = r;
+      t.anterior[r.id] = r;
     });
+    t.el.dataset.quadros = String(quadros || 0);
     const agora = performance.now();
-    if (bytes > est.ultimoBytes) {
-      est.ultimoBytes = bytes;
-      est.ultimoProgresso = agora;
-    } else if (pc.connectionState === "connected" && agora - est.ultimoProgresso > TRAVADO_MS) {
-      refazer("o vídeo parou de chegar");
+    if (bytes > t.ultimoBytes) {
+      t.ultimoBytes = bytes;
+      t.ultimoProgresso = agora;
+    } else if (pc.connectionState === "connected" && agora - t.ultimoProgresso > TRAVADO_MS) {
+      refazer(t, "o vídeo parou de chegar");
       return;
     }
-    // Conectado e sem quadro decodificado: pede quadro-chave (o servidor limita a taxa).
-    if (pc.connectionState === "connected" && est.conectadoEm && !quadros &&
-        agora - est.conectadoEm > SEM_QUADRO_MS && agora - est.pediuChaveEm > SEM_QUADRO_MS) {
-      est.pediuChaveEm = agora;
-      enviar({ t: "pedir_chave" });
+    // Conectado e sem quadro decodificado: pede quadro-chave a ESTE emissor.
+    if (pc.connectionState === "connected" && t.conectadoEm && !quadros &&
+        agora - t.conectadoEm > SEM_QUADRO_MS && agora - t.pediuChaveEm > SEM_QUADRO_MS) {
+      t.pediuChaveEm = agora;
+      enviar({ t: "pedir_chave_de", emissor: t.emissor });
     }
-    const perdaPct = recebidos + perdidos > 0 ? (100 * perdidos) / (recebidos + perdidos) : 0;
-    est.resumo = { kbps: kbpsTotal, rtt, perda: perdaPct };
-    estat("recebendo", `${Math.round(kbpsTotal)} kbit/s`);
-    if (rtt !== null) estat("ida e volta", `${rtt.toFixed(0)} ms`);
-    estat("perda", `${perdaPct.toFixed(1)} %`);
-    if (jitter !== null) estat("buffer do tocador", `${jitter.toFixed(0)} ms`);
-    if (decod !== null) estat("decodificação", `${decod.toFixed(1)} ms/quadro`);
-    if (rtt !== null && jitter !== null) estat("atraso de rede + tocador", `≈ ${(rtt / 2 + jitter + (decod || 0)).toFixed(0)} ms`);
+    const perda = recebidos + perdidos > 0 ? (100 * perdidos) / (recebidos + perdidos) : 0;
+    t.resumo = { kbps: kbpsTotal, rtt, perda };
+    if (pc.connectionState === "connected") {
+      const partes = [`${Math.round(fps)} fps`, mbps(kbpsTotal)];
+      if (rtt !== null) partes.push(`${Math.round(rtt)} ms`);
+      if (perda >= 0.5) partes.push(`${perda.toFixed(1)} % perda`);
+      partes.push(via ? `UDP · ${via}` : "UDP");
+      t.med.textContent = partes.join(" · ");
+    }
+    const botaoMenu = document.querySelector(`.fonte[data-emissor="${t.emissor}"] small`);
+    if (botaoMenu && t.altura) botaoMenu.textContent = `${t.altura}p`;
   }
 
   function estatisticaServidor() {
-    if (!est.pc || est.pc.connectionState !== "connected") return;
-    const r = est.resumo;
+    const abertas = [...est.telas.values()].filter((t) => t.pc && t.pc.connectionState === "connected");
+    if (!abertas.length) return;
+    const r = abertas.reduce((a, t) => ({
+      kbps: a.kbps + t.resumo.kbps,
+      rtt: Math.max(a.rtt, t.resumo.rtt || 0),
+      perda: Math.max(a.perda, t.resumo.perda),
+    }), { kbps: 0, rtt: 0, perda: 0 });
     enviar({
       t: "estatistica",
       perda_pct: Math.round(r.perda * 10) / 10,
-      rtt_ms: r.rtt === null ? 0 : Math.round(r.rtt),
+      rtt_ms: Math.round(r.rtt),
       recebido_kbps: Math.round(r.kbps),
     });
   }
 
   // ---------- Início ----------
   function entrar(e) {
-    e.preventDefault();
+    if (e) e.preventDefault();
     erroEntrada("");
     const nome = $("campo-nome").value.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 40);
     if (!nome) { erroEntrada("Digite o seu nome."); $("campo-nome").focus(); return; }
@@ -567,15 +866,15 @@
     est.tentativas = 0;
     $("botao-entrar").disabled = true;
     $("tela-entrada").hidden = true;
-    $("tela-palco").hidden = false;
-    // O clique em "Entrar" é o gesto que libera o som.
-    definirMudo(false);
-    aviso("Conectando…");
+    $("tela-sala").hidden = false;
+    // O clique em "Entrar" é o gesto que libera o som (e o VU).
+    try { est.som = est.som || new AudioContext(); est.som.resume().catch(() => {}); } catch (_) { est.som = null; }
+    desenharMenu();
     conectar();
   }
 
   function iniciar() {
-    const { sala, convite } = lerDoEndereco();
+    const { sala, convite, nomeLink } = lerDoEndereco();
     est.sala = sala;
     est.convite = convite;
     if (convite && sala) {
@@ -584,35 +883,38 @@
     }
     try { $("campo-nome").value = localStorage.getItem("bifrost.nome") || ""; } catch (_) {}
     $("form-entrada").addEventListener("submit", entrar);
-    $("botao-som").addEventListener("click", () => definirMudo(!$("video").muted));
-    $("botao-ativar-som").addEventListener("click", () => definirMudo(false));
-    $("volume").addEventListener("input", (e) => {
-      const v = Number(e.target.value);
-      $("video").volume = v;
-      $("microfone").volume = v;
-      if (v > 0 && $("video").muted) definirMudo(false); else atualizarSom();
+    $("aviso").addEventListener("click", () => aviso(null));
+    for (const b of document.querySelectorAll("button.titulo")) {
+      b.addEventListener("click", () => {
+        const s = b.closest(".secao");
+        s.classList.toggle("recolhida");
+        b.setAttribute("aria-expanded", String(!s.classList.contains("recolhida")));
+      });
+    }
+    $("botao-convidar").addEventListener("click", async () => {
+      const link = `${location.origin}/sala/${est.sala}#c=${est.convite}`;
+      try {
+        await navigator.clipboard.writeText(link);
+        aviso("Link copiado.");
+      } catch (_) {
+        aviso("Não deu para copiar o link sozinho; copie da barra de endereço.");
+      }
     });
-    $("botao-info").addEventListener("click", () => {
-      const painel = $("estatisticas");
-      painel.hidden = !painel.hidden;
-      $("botao-info").setAttribute("aria-pressed", String(!painel.hidden));
+    $("botao-trocar").addEventListener("click", () => {
+      parar("");
+      est.convite = null;
+      $("campo-convite").value = "";
+      history.replaceState(null, "", "/");
+      $("campo-convite").focus();
     });
-    $("botao-tela").addEventListener("click", () => {
-      const m = $("moldura");
-      if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-      else (m.requestFullscreen || m.webkitRequestFullscreen)?.call(m);
-    });
-    $("video").addEventListener("dblclick", () => $("botao-tela").click());
-    // Toque em celular mostra os controles por alguns segundos.
-    let esconder = 0;
-    $("moldura").addEventListener("pointerdown", () => {
-      $("moldura").classList.add("mostrar");
-      clearTimeout(esconder);
-      esconder = setTimeout(() => $("moldura").classList.remove("mostrar"), 3000);
-    });
-    window.addEventListener("pagehide", () => {
-      enviar({ t: "sair" });
-    });
+    addEventListener("resize", arrumarGrade, { passive: true });
+    window.addEventListener("pagehide", () => enviar({ t: "sair" }));
+    // `#c=...&n=Nome` entra direto (link pronto, ex.: telão).
+    if (convite && sala && nomeLink) {
+      $("campo-nome").value = nomeLink.slice(0, 40);
+      entrar();
+      return;
+    }
     (convite ? $("campo-nome") : $("campo-convite")).focus();
   }
 

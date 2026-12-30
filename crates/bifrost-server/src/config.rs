@@ -16,6 +16,8 @@ pub struct Limites {
     pub rajada: u32,
     pub max_salas: usize,
     pub max_participantes_por_sala: usize,
+    /// Transmissões (emissores) ao mesmo tempo numa sala.
+    pub max_emissores_por_sala: usize,
     pub max_conexoes: usize,
     /// Sem receber nada por este tempo, a conexão cai.
     pub ocioso: Duration,
@@ -39,6 +41,7 @@ impl Default for Limites {
             rajada: 100,
             max_salas: 32,
             max_participantes_por_sala: 64,
+            max_emissores_por_sala: 8,
             max_conexoes: 512,
             ocioso: Duration::from_secs(60),
             ping: Duration::from_secs(25),
@@ -59,6 +62,10 @@ pub struct ConfigSinal {
     pub origens: Vec<String>,
     /// Validade padrão dos convites criados com a sala.
     pub validade_convite: Duration,
+    /// `false` (padrão): só o dono da sala transmite (convite de emissor + login do
+    /// dono). `true`: qualquer login que o Cloudflare Access deixou passar transmite,
+    /// desde que tenha um convite de emissor (que só o dono gera).
+    pub emissores_convidados: bool,
     pub limites: Limites,
 }
 
@@ -68,6 +75,7 @@ impl Default for ConfigSinal {
             stun: vec!["stun:stun.cloudflare.com:3478".into()],
             origens: Vec::new(),
             validade_convite: Duration::from_secs(12 * 3600),
+            emissores_convidados: false,
             limites: Limites::default(),
         }
     }
@@ -177,6 +185,11 @@ impl Config {
                 "BIFROST_MAX_PARTICIPANTES",
                 padrao.max_participantes_por_sala,
             )?,
+            max_emissores_por_sala: ler_num(
+                &ler,
+                "BIFROST_MAX_EMISSORES",
+                padrao.max_emissores_por_sala,
+            )?,
             max_conexoes: ler_num(&ler, "BIFROST_MAX_CONEXOES", padrao.max_conexoes)?,
             ..padrao
         };
@@ -195,6 +208,8 @@ impl Config {
                 "BIFROST_VALIDADE_CONVITE_S",
                 12 * 3600u64,
             )?),
+            emissores_convidados: ler("BIFROST_EMISSORES_CONVIDADOS")
+                .is_some_and(|v| matches!(v.trim(), "1" | "sim" | "true" | "on")),
             limites,
         };
 

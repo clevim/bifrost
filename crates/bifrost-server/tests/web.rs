@@ -53,6 +53,25 @@ async fn pagina_servida_com_csp() {
     assert!(part.contains("const CORES"));
     let (_, _, css) = get(a, "/web/estilo.css", "").await;
     assert!(css.starts_with("/*") && css.contains(":root"));
+    // Identidade: logo, ícone da aba e a fonte servida daqui (a CSP deixa a fonte
+    // da própria origem e nada de fora).
+    for (arquivo, tipo) in [
+        ("/web/logo.png", "image/png"),
+        ("/web/favicon.png", "image/png"),
+        ("/web/instrument-sans.woff2", "font/woff2"),
+        ("/web/instrument-sans-OFL.txt", "text/plain"),
+    ] {
+        let (st, cab, _) = get(a, arquivo, "").await;
+        assert_eq!(st, 200, "{arquivo}");
+        assert!(cab.contains(&format!("content-type: {tipo}")), "{arquivo}: {cab}");
+        assert!(cab.contains("font-src 'self'"));
+    }
+    let (_, _, html) = get(a, "/", "").await;
+    assert!(html.contains("/web/logo") && html.contains("/web/favicon.png"));
+    let (_, _, css) = get(a, "/web/estilo.css", "").await;
+    assert!(css.contains("url(\"/web/instrument-sans.woff2\")"));
+    assert!(!css.contains("googleapis"));
+
     let (st, cab, _) = get(a, "/web/icone.svg", "").await;
     assert_eq!(st, 200);
     assert!(cab.contains("image/svg+xml"));

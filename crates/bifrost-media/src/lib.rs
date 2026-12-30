@@ -9,7 +9,10 @@
 //! - [`transmissor`]: o caminho real: N espectadores identificados pelo `PeerId` do
 //!   `bifrost-server`, oferta/candidatos pela sinalização, STUN (srflx), eventos e
 //!   estatísticas por espectador, bitrate pelo menor (TWCC).
-//! - [`stun`]: cliente STUN mínimo (Binding) usado pelo transmissor.
+//! - [`receptor`]: o lado de quem assiste no app: str0m recvonly, decodificação por
+//!   GStreamer (o melhor decodificador que funciona) até RGBA, som com volume/mudo e
+//!   nível para o VU, sincronia de áudio e vídeo pelo RTCP SR.
+//! - [`stun`]: cliente STUN mínimo (Binding) usado pelo transmissor e pelo receptor.
 //! - [`h264`] e [`opus`]: utilidades pequenas de bitstream (achar SPS/PPS/IDR, TOC).
 //!
 //! # Tela que só gasta quando muda
@@ -34,6 +37,7 @@ mod faixas;
 pub mod h264;
 pub mod opus;
 pub mod pipeline;
+pub mod receptor;
 pub mod stun;
 pub mod transmissor;
 
@@ -42,6 +46,7 @@ use std::sync::Arc;
 pub use codificador::Codificador;
 pub use envio::{ConfigEnvio, ServidorWebRtc};
 pub use pipeline::{ConfigPipeline, FonteAudio, FonteVideo, Pipeline};
+pub use receptor::{ConfigReceptor, EstatisticaReceptor, EventoReceptor, QuadroVideo, Receptor};
 pub use transmissor::{ConfigTransmissor, EstatisticaPeer, EventoTransmissor, PeerId, Transmissor};
 
 /// Qual faixa um quadro codificado carrega.
@@ -83,6 +88,8 @@ pub enum Erro {
     Gst(String),
     #[error("nenhum codificador H.264 funciona nesta máquina")]
     SemCodificador,
+    #[error("nenhum decodificador H.264 funciona nesta máquina")]
+    SemDecodificador,
     #[error("WebRTC: {0}")]
     Rtc(String),
     #[error("E/S: {0}")]

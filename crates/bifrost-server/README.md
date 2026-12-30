@@ -24,8 +24,40 @@ Cloudflare Access:
 | `GET /` e `GET /sala/{sala}` | não | página de quem assiste (`web/` do repositório, embutida no binário) |
 | `GET /web/{arquivo}` | não | CSS, JS e ícone da página |
 
-O emissor precisa de **convite de emissor + login do Access + ser o dono da sala**.
-Espectador precisa só do convite de espectador. As rotas `/api` exigem
+O emissor precisa de **convite de emissor + login do Access + ser o dono da sala**
+(com `BIFROST_EMISSORES_CONVIDADOS=1`, qualquer login que o Access deixou passar, com
+o convite de emissor que só o dono gera). Espectador precisa só do convite de
+espectador.
+
+## Várias transmissões na mesma sala
+
+Como no Bifröst de hoje, uma sala aceita várias pessoas transmitindo ao mesmo tempo
+(até `BIFROST_MAX_EMISSORES`, padrão 8; o seguinte recebe `recusado` com "a sala já
+tem transmissões demais"). Cada transmissão é o `PeerId` da conexão de emissor.
+Mensagens novas (só acréscimos no `proto.rs`; as antigas continuam iguais):
+
+| Mensagem | Sentido | O que é |
+| --- | --- | --- |
+| `{"t":"no_ar","emissor":7,"nome":"Ana"}` | servidor → todos | uma transmissão entrou no ar; quem entra na sala recebe uma por transmissão já no ar |
+| `{"t":"fora_do_ar","emissor":7}` | servidor → todos | a transmissão saiu do ar (vem antes do `saiu`) |
+| `{"t":"rota_de","emissor":7,"rota":"direto","reserva":"repasse"}` | servidor → espectador | rota da mídia de UM emissor até este espectador |
+| `{"t":"pedir_chave_de","emissor":7}` | espectador → servidor | quadro-chave a UM emissor (o `pedir_chave` sem destino vai para todos) |
+
+- **Rotas por emissor**: o planejador (`PlanejadorRotas::planejar_para`) decide a rota
+  de cada espectador até cada emissor (hoje: os 4 primeiros direto, o resto pelo
+  repasse, contados por emissor). Quando um emissor entra, os espectadores que já
+  estão ganham uma rota até ele, em ordem de entrada.
+- Cada emissor recebe os **próprios** `filhos` (só quando mudam) e o aviso de
+  publicar no repasse (`rota: repasse`) quando algum espectador dele vai por lá.
+- `sdp`/`candidato` com `para` já iam para o participante certo; `pedir_chave_de`
+  vai só para o emissor indicado (com o limite de 500 ms por destino).
+- O `rota` sem emissor continua indo na entrada (para quem só entende um emissor).
+  Chega depois da lista de `no_ar`: quem reconecta usa isso para saber que a lista
+  terminou.
+- **Repasse**: cada transmissão tem o seu canal (`sala#emissor`). Um espectador usa
+  o canal do primeiro emissor que o põe no repasse (por enquanto, um emissor por
+  espectador no repasse; o protocolo do repasse ainda não diz para qual emissor é a
+  oferta `para: null`). As rotas `/api` exigem
 `Content-Type: application/json` (força preflight de CORS: protege contra CSRF com
 o cookie do Access).
 
@@ -91,6 +123,10 @@ cargo run -p bifrost-server -- --dev
 cargo run -p bifrost-sinal --example emissor   # imprime o link; abra no navegador
 ```
 
+Para várias telas na mesma sala, o primeiro `emissor` imprime a linha
+`--sala ... --convite ...`; rode outro com ela (e `--nome Bia --frequencia 880`, por
+exemplo).
+
 Espectadores com rota `repasse` (do 5º em diante) oferecem ao repasse
 (`"para": null`), mas o emissor ainda **não publica no repasse** (o `Emissor` só
 registra no log o `rota: repasse` que recebe): eles entram e ficam sem vídeo até isso
@@ -125,6 +161,8 @@ PLI ao emissor quando um espectador conecta ou pede (no máximo um a cada 500 ms
 | `BIFROST_VALIDADE_CONVITE_S` | `43200` | validade dos convites criados com a sala (máx. 7 dias) |
 | `BIFROST_MAX_SALAS` | `32` | salas ao mesmo tempo |
 | `BIFROST_MAX_PARTICIPANTES` | `64` | participantes por sala |
+| `BIFROST_MAX_EMISSORES` | `8` | transmissões ao mesmo tempo por sala |
+| `BIFROST_EMISSORES_CONVIDADOS` | `0` | `1` = qualquer login do Access com convite de emissor transmite (não só o dono) |
 | `BIFROST_MAX_CONEXOES` | `512` | conexões WebSocket ao mesmo tempo |
 | `BIFROST_REPASSE` | `1` | `0` desliga o repasse |
 | `BIFROST_REPASSE_UDP` | `0.0.0.0:40000` | socket UDP do repasse |
@@ -202,10 +240,25 @@ um `curl` de fora do container em `/saude` (a imagem distroless não tem shell).
 
 HTML + CSS + JS puro, sem build e sem nada externo. Os arquivos ficam em `web/` na raiz
 e entram no binário com `include_bytes!` (o container não depende de arquivos). Vão com
-CSP restritiva (`default-src 'none'; script-src 'self'; style-src 'self'; connect-src
-'self'; ...`, nada inline), `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY` e
-`ETag` (o navegador revalida barato). Identidade visual: variáveis no bloco `:root` de
-`web/estilo.css` e a constante `CORES` em `web/particulas.js`.
+CSP restritiva (`default-src 'none'; script-src 'self'; style-src 'self'; font-src
+'self'; connect-src 'self'; ...`, nada inline), `Referrer-Policy: no-referrer`,
+`X-Frame-Options: DENY` e `ETag` (o navegador revalida barato).
+
+Identidade do Bifröst de hoje (`docs/referencia-web-v1.md`): logo e ícone da aba
+(cópias de `assets/logo.png` e `assets/favicon.png`), cores do bloco `:root` de
+`web/estilo.css` (céu `#121829`, espectro), Instrument Sans servida pelo próprio
+servidor (`web/instrument-sans.woff2`, subconjunto latino da fonte variável do
+repositório google/fonts, com `web/instrument-sans-OFL.txt`) e o fundo de partículas
+com `CORES = ['#ff7a7a','#ffc56b','#7fe0a0','#5ec4ff','#a68bff']`.
+
+Estrutura (como a web de hoje): cabeçalho com logo e faixa do espectro (acende quando
+há tela aberta), menu à esquerda com "Ao vivo" (as transmissões; clique abre/fecha) e
+"Na sala" (pessoas, Convidar, Trocar sala), e o palco: cada transmissão aberta é um
+tile com a barra de controles (silenciar, volume, ouvir só esta, destacar, tela
+cheia, fechar), medidas (fps · Mbps · ms · UDP) e o VU. As telas se ajustam para caber
+sem rolar; no destaque, uma grande e as outras numa tira ao lado. Com uma tela só no
+ar ela abre sozinha; com várias, a pessoa escolhe (dá para abrir todas). `#n=Nome` no
+link (junto do `#c=`) entra direto, sem digitar o nome.
 
 ## Limitações conhecidas
 

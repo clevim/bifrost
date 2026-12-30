@@ -60,6 +60,9 @@ pub enum DoCliente {
     /// Saída limpa.
     Sair,
     Ping,
+    /// Pedido de quadro-chave a UM emissor da sala (várias transmissões ao mesmo
+    /// tempo). O `PedirChave` sem destino vai para todos os emissores.
+    PedirChaveDe { emissor: PeerId },
 }
 
 /// Mensagens do servidor para o cliente.
@@ -88,6 +91,18 @@ pub enum DoServidor {
     /// Pedido de quadro-chave (só o emissor recebe).
     PedirChave { de: PeerId },
     Pong,
+    /// Uma transmissão entrou no ar na sala (um emissor conectou). Quem entra na
+    /// sala recebe um destes para cada transmissão que já está no ar.
+    NoAr { emissor: PeerId, nome: String },
+    /// A transmissão de `emissor` saiu do ar.
+    ForaDoAr { emissor: PeerId },
+    /// Rota da mídia de UM emissor até este espectador (uma por transmissão no ar).
+    /// O `Rota` sem emissor continua indo na entrada, para quem só entende um emissor.
+    RotaDe {
+        emissor: PeerId,
+        rota: Rota,
+        reserva: Option<Rota>,
+    },
 }
 
 #[cfg(test)]
@@ -111,5 +126,23 @@ mod testes {
         let r = DoServidor::Rota { rota: Rota::Arvore { pai: 3 }, reserva: Some(Rota::Repasse) };
         let s = serde_json::to_string(&r).unwrap();
         assert_eq!(serde_json::from_str::<DoServidor>(&s).unwrap(), r);
+    }
+
+    #[test]
+    fn varios_emissores_json() {
+        let m = DoServidor::NoAr { emissor: 7, nome: "Ana".into() };
+        assert_eq!(serde_json::to_string(&m).unwrap(), r#"{"t":"no_ar","emissor":7,"nome":"Ana"}"#);
+        let m = DoServidor::ForaDoAr { emissor: 7 };
+        assert_eq!(serde_json::to_string(&m).unwrap(), r#"{"t":"fora_do_ar","emissor":7}"#);
+        let m = DoServidor::RotaDe { emissor: 7, rota: Rota::Direto, reserva: None };
+        assert_eq!(
+            serde_json::to_string(&m).unwrap(),
+            r#"{"t":"rota_de","emissor":7,"rota":"direto","reserva":null}"#
+        );
+        let c: DoCliente = serde_json::from_str(r#"{"t":"pedir_chave_de","emissor":7}"#).unwrap();
+        assert_eq!(c, DoCliente::PedirChaveDe { emissor: 7 });
+        // O antigo continua igual.
+        let c: DoCliente = serde_json::from_str(r#"{"t":"pedir_chave"}"#).unwrap();
+        assert_eq!(c, DoCliente::PedirChave);
     }
 }

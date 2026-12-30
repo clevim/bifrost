@@ -34,7 +34,7 @@ use crate::config::ConfigSinal;
 use crate::convite::{agora_unix, ChaveConvite};
 use crate::limite::Balde;
 use crate::repasse::{ComandoRepasse, Repasse};
-use crate::rotas::{InfoEspectador, PlanejadorRotas};
+use crate::rotas::{InfoEspectador, PlanejadorRotas, Plano};
 
 /// Tamanho máximo do nome de sala aceito.
 const SALA_MAX: usize = 64;
@@ -49,7 +49,14 @@ struct Membro {
     papel: Papel,
     saida: mpsc::Sender<DoServidor>,
     fechar: Arc<Notify>,
+    /// Rota dada na entrada (`Rota` sem emissor, para quem só entende um emissor).
     rota: Option<Rota>,
+    /// Espectador: rota até cada emissor no ar (`RotaDe`).
+    rotas: HashMap<PeerId, Rota>,
+    /// Emissor: últimos `filhos` mandados (só manda de novo quando muda).
+    filhos_avisados: Option<Vec<PeerId>>,
+    /// Emissor: já avisado para publicar no repasse.
+    avisou_repasse: bool,
     upload_kbps: Option<u32>,
     ajuda_transmitir: bool,
     nativo: bool,
@@ -68,48 +75,111 @@ struct Sala {
     dono: String,
     vazia_desde: Option<Instant>,
     membros: HashMap<PeerId, Membro>,
-    /// Já avisamos o emissor para publicar no repasse.
-    avisou_repasse: bool,
 }
 
 impl Sala {
-    fn emissor(&self) -> Option<(&PeerId, &Membro)> {
-        self.membros.iter().find(|(_, m)| m.papel == Papel::Emissor)
-    }
-
-    fn filhos_diretos(&self) -> Vec<PeerId> {
+    /// Emissores (transmissões no ar), em ordem de entrada.
+    fn emissores(&self) -> Vec<PeerId> {
         let mut v: Vec<PeerId> = self
             .membros
             .iter()
-            .filter(|(_, m)| m.papel == Papel::Espectador && m.rota == Some(Rota::Direto))
+            .filter(|(_, m)| m.papel == Papel::Emissor)
             .map(|(id, _)| *id)
             .collect();
         v.sort_unstable();
         v
     }
 
-    fn alguem_no_repasse(&self) -> bool {
+    fn eh_emissor(&self, id: PeerId) -> bool {
         self.membros
-            .values()
-            .any(|m| m.papel == Papel::Espectador && (m.rota == Some(Rota::Repasse)))
+            .get(&id)
+            .is_some_and(|m| m.papel == Papel::Emissor)
     }
 
-    /// Atualiza o emissor: filhos diretos e, se preciso, "publique no repasse".
-    fn avisar_emissor(&mut self) {
-        let filhos = self.filhos_diretos();
-        let repasse = self.alguem_no_repasse() && !self.avisou_repasse;
-        if let Some((_, e)) = self.emissor() {
-            e.enviar(DoServidor::Filhos { filhos });
-            if repasse {
+    /// Espectadores com `rota` até `emissor`.
+    fn com_rota(&self, emissor: PeerId, rota: Rota) -> Vec<PeerId> {
+        let mut v: Vec<PeerId> = self
+            .membros
+            .iter()
+            .filter(|(_, m)| m.papel == Papel::Espectador && m.rotas.get(&emissor) == Some(&rota))
+            .map(|(id, _)| *id)
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// O que o planejador sabe dos espectadores, com a rota até `emissor`.
+    fn info_espectadores(&self, emissor: Option<PeerId>, sem: PeerId) -> Vec<InfoEspectador> {
+        let mut v: Vec<InfoEspectador> = self
+            .membros
+            .iter()
+            .filter(|(i, m)| m.papel == Papel::Espectador && **i != sem)
+            .map(|(i, m)| InfoEspectador {
+                id: *i,
+                rota: match emissor {
+                    Some(e) => m.rotas.get(&e).copied(),
+                    None => m.rota,
+                },
+                upload_kbps: m.upload_kbps,
+                ajuda_transmitir: m.ajuda_transmitir,
+                nativo: m.nativo,
+            })
+            .collect();
+        v.sort_unstable_by_key(|i| i.id);
+        v
+    }
+
+    /// Atualiza cada emissor: filhos diretos (quando mudam) e, se preciso, "publique
+    /// no repasse".
+    fn avisar_emissores(&mut self) {
+        for e in self.emissores() {
+            let filhos = self.com_rota(e, Rota::Direto);
+            let repasse = !self.com_rota(e, Rota::Repasse).is_empty();
+            let Some(m) = self.membros.get_mut(&e) else {
+                continue;
+            };
+            if m.filhos_avisados.as_ref() != Some(&filhos) {
+                m.enviar(DoServidor::Filhos {
+                    filhos: filhos.clone(),
+                });
+                m.filhos_avisados = Some(filhos);
+            }
+            if repasse && !m.avisou_repasse {
                 // O protocolo não tem mensagem própria para isso; `Rota { Repasse }`
                 // para o emissor quer dizer "publique também no repasse".
-                e.enviar(DoServidor::Rota {
+                m.enviar(DoServidor::Rota {
                     rota: Rota::Repasse,
                     reserva: None,
                 });
-                self.avisou_repasse = true;
+                m.avisou_repasse = true;
             }
         }
+    }
+
+    /// Canal do repasse para um participante: cada transmissão tem o seu
+    /// (`sala#emissor`). O espectador usa o do primeiro emissor que o põe no repasse
+    /// (por enquanto, um emissor por espectador no repasse).
+    ///
+    /// Sem ninguém no ar, o espectador fica num canal só dele na sala (aceito, sem
+    /// mídia): quando um emissor entrar, ele recebe `rota_de` e oferece de novo.
+    fn canal_repasse(&self, sala: &str, eu: PeerId, papel: Papel) -> Option<String> {
+        let emissor = match papel {
+            Papel::Emissor => eu,
+            Papel::Espectador => {
+                let emissores = self.emissores();
+                let m = self.membros.get(&eu)?;
+                match emissores
+                    .iter()
+                    .copied()
+                    .find(|e| m.rotas.get(e) == Some(&Rota::Repasse))
+                    .or(emissores.first().copied())
+                {
+                    Some(e) => e,
+                    None => return Some(format!("{sala}#sem-emissor")),
+                }
+            }
+        };
+        Some(format!("{sala}#{emissor}"))
     }
 }
 
@@ -158,6 +228,8 @@ pub enum Recusa {
     SalaCheia,
     #[error("a sala já tem emissor")]
     JaTemEmissor,
+    #[error("a sala já tem transmissões demais")]
+    EmissoresDemais,
     #[error("servidor cheio")]
     Cheio,
     #[error("só o dono da sala pode fazer isso")]
@@ -171,7 +243,9 @@ impl Recusa {
             Recusa::Login => StatusCode::UNAUTHORIZED,
             Recusa::NaoEhDono => StatusCode::FORBIDDEN,
             Recusa::SalaNaoExiste => StatusCode::NOT_FOUND,
-            Recusa::SalaCheia | Recusa::JaTemEmissor => StatusCode::CONFLICT,
+            Recusa::SalaCheia | Recusa::JaTemEmissor | Recusa::EmissoresDemais => {
+                StatusCode::CONFLICT
+            }
             Recusa::Cheio => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
@@ -314,7 +388,6 @@ impl Estado {
                     dono: dono.sujeito.clone(),
                     vazia_desde: Some(Instant::now()),
                     membros: HashMap::new(),
-                    avisou_repasse: false,
                 },
             );
         }
@@ -419,38 +492,42 @@ impl Estado {
             return Err(Recusa::SalaCheia);
         }
         if p.papel == Papel::Emissor {
-            if s.emissor().is_some() {
-                return Err(Recusa::JaTemEmissor);
+            if s.emissores().len() >= self.cfg.limites.max_emissores_por_sala.max(1) {
+                return Err(Recusa::EmissoresDemais);
             }
-            // Convite de emissor + login + ser o dono.
-            if !self.verificador.eh_dev() && identidade.map(|i| &i.sujeito) != Some(&s.dono) {
+            // Convite de emissor + login + ser o dono (ou, com `emissores_convidados`,
+            // qualquer login que o Access deixou passar).
+            let dono_ok = identidade.map(|i| &i.sujeito) == Some(&s.dono);
+            if !self.verificador.eh_dev() && !dono_ok && !self.cfg.emissores_convidados {
                 return Err(Recusa::NaoEhDono);
             }
         }
 
         let id = self.proximo_peer.fetch_add(1, Ordering::Relaxed);
-        let plano = (p.papel == Papel::Espectador).then(|| {
-            let outros: Vec<InfoEspectador> = s
-                .membros
+        let novo_info = InfoEspectador {
+            id,
+            rota: None,
+            upload_kbps: p.upload_kbps,
+            ajuda_transmitir: p.ajuda_transmitir,
+            nativo: p.nativo,
+        };
+        let emissores = s.emissores();
+        // Espectador: rota de entrada (a antiga, uma só) e uma por emissor no ar.
+        let (plano, rotas) = if p.papel == Papel::Espectador {
+            let plano = self
+                .planejador
+                .planejar(&s.info_espectadores(None, id), &novo_info);
+            let rotas: Vec<(PeerId, Plano)> = emissores
                 .iter()
-                .filter(|(_, m)| m.papel == Papel::Espectador)
-                .map(|(i, m)| InfoEspectador {
-                    id: *i,
-                    rota: m.rota,
-                    upload_kbps: m.upload_kbps,
-                    ajuda_transmitir: m.ajuda_transmitir,
-                    nativo: m.nativo,
+                .map(|e| {
+                    let outros = s.info_espectadores(Some(*e), id);
+                    (*e, self.planejador.planejar_para(*e, &outros, &novo_info))
                 })
                 .collect();
-            let novo = InfoEspectador {
-                id,
-                rota: None,
-                upload_kbps: p.upload_kbps,
-                ajuda_transmitir: p.ajuda_transmitir,
-                nativo: p.nativo,
-            };
-            self.planejador.planejar(&outros, &novo)
-        });
+            (Some(plano), rotas)
+        } else {
+            (None, Vec::new())
+        };
 
         let membro = Membro {
             nome: nome.clone(),
@@ -458,17 +535,23 @@ impl Estado {
             saida,
             fechar,
             rota: plano.map(|x| x.rota),
+            rotas: rotas.iter().map(|(e, pl)| (*e, pl.rota)).collect(),
+            filhos_avisados: None,
+            avisou_repasse: false,
             upload_kbps: p.upload_kbps,
             ajuda_transmitir: p.ajuda_transmitir,
             nativo: p.nativo,
         };
 
-        // Para quem entrou: boas-vindas e quem já está.
+        // Para quem entrou: boas-vindas, quem já está e o que está no ar.
         membro.enviar(DoServidor::Bemvindo {
             voce: id,
             stun: self.cfg.stun.clone(),
         });
-        for (outro, m) in &s.membros {
+        let mut ids: Vec<PeerId> = s.membros.keys().copied().collect();
+        ids.sort_unstable();
+        for outro in &ids {
+            let m = &s.membros[outro];
             membro.enviar(DoServidor::Entrou {
                 quem: *outro,
                 nome: m.nome.clone(),
@@ -479,6 +562,18 @@ impl Estado {
                 nome: nome.clone(),
                 papel: p.papel,
             });
+            if p.papel == Papel::Emissor {
+                m.enviar(DoServidor::NoAr {
+                    emissor: id,
+                    nome: nome.clone(),
+                });
+            }
+        }
+        for e in &emissores {
+            membro.enviar(DoServidor::NoAr {
+                emissor: *e,
+                nome: s.membros[e].nome.clone(),
+            });
         }
         if let Some(pl) = plano {
             membro.enviar(DoServidor::Rota {
@@ -486,9 +581,50 @@ impl Estado {
                 reserva: pl.reserva,
             });
         }
+        for (e, pl) in &rotas {
+            membro.enviar(DoServidor::RotaDe {
+                emissor: *e,
+                rota: pl.rota,
+                reserva: pl.reserva,
+            });
+        }
         s.membros.insert(id, membro);
+
+        // Emissor novo: rota de cada espectador que já está até ele (por ordem de
+        // entrada, como se cada um tivesse acabado de chegar).
+        if p.papel == Papel::Emissor {
+            let espectadores: Vec<PeerId> = ids
+                .iter()
+                .copied()
+                .filter(|i| s.membros[i].papel == Papel::Espectador)
+                .collect();
+            for v in espectadores {
+                let outros: Vec<InfoEspectador> = s
+                    .info_espectadores(Some(id), v)
+                    .into_iter()
+                    .filter(|i| i.rota.is_some())
+                    .collect();
+                let m = &s.membros[&v];
+                let info = InfoEspectador {
+                    id: v,
+                    rota: None,
+                    upload_kbps: m.upload_kbps,
+                    ajuda_transmitir: m.ajuda_transmitir,
+                    nativo: m.nativo,
+                };
+                let pl = self.planejador.planejar_para(id, &outros, &info);
+                if let Some(m) = s.membros.get_mut(&v) {
+                    m.rotas.insert(id, pl.rota);
+                    m.enviar(DoServidor::RotaDe {
+                        emissor: id,
+                        rota: pl.rota,
+                        reserva: pl.reserva,
+                    });
+                }
+            }
+        }
         s.vazia_desde = None;
-        s.avisar_emissor();
+        s.avisar_emissores();
         tracing::info!(sala = %p.sala, peer = id, papel = ?p.papel, rota = ?plano.map(|x| x.rota), "entrou");
         Ok(id)
     }
@@ -498,13 +634,15 @@ impl Estado {
             let mut salas = self.salas();
             if let Some(s) = salas.get_mut(sala) {
                 if let Some(m) = s.membros.remove(&id) {
-                    for outro in s.membros.values() {
+                    for outro in s.membros.values_mut() {
+                        if m.papel == Papel::Emissor {
+                            outro.rotas.remove(&id);
+                            outro.enviar(DoServidor::ForaDoAr { emissor: id });
+                        }
                         outro.enviar(DoServidor::Saiu { quem: id });
                     }
-                    if m.papel == Papel::Emissor {
-                        s.avisou_repasse = false;
-                    } else if m.rota == Some(Rota::Direto) {
-                        s.avisar_emissor();
+                    if m.papel == Papel::Espectador && !m.rotas.is_empty() {
+                        s.avisar_emissores();
                     }
                     if s.membros.is_empty() {
                         s.vazia_desde = Some(Instant::now());
@@ -530,11 +668,29 @@ impl Estado {
         }
     }
 
-    fn pedir_chave(&self, sala: &str, de: PeerId) {
+    /// Pedido de quadro-chave de `de` a um emissor (`Some`) ou a todos (`None`).
+    fn pedir_chave(&self, sala: &str, de: PeerId, emissor: Option<PeerId>) {
         let salas = self.salas();
-        if let Some((_, e)) = salas.get(sala).and_then(|s| s.emissor()) {
-            e.enviar(DoServidor::PedirChave { de });
+        let Some(s) = salas.get(sala) else { return };
+        for e in s.emissores() {
+            if emissor.is_none_or(|x| x == e) {
+                s.membros[&e].enviar(DoServidor::PedirChave { de });
+            }
         }
+    }
+
+    /// Canal do repasse de `eu` (ver [`Sala::canal_repasse`]).
+    fn canal_repasse(&self, sala: &str, eu: PeerId, papel: Papel) -> Option<String> {
+        self.salas()
+            .get(sala)
+            .and_then(|s| s.canal_repasse(sala, eu, papel))
+    }
+
+    /// `emissor` é uma transmissão desta sala?
+    fn eh_emissor(&self, sala: &str, emissor: PeerId) -> bool {
+        self.salas()
+            .get(sala)
+            .is_some_and(|s| s.eh_emissor(emissor))
     }
 }
 
@@ -648,7 +804,8 @@ struct Sessao {
     /// `(sala, id, papel)` depois de entrar.
     dentro: Option<(String, PeerId, Papel)>,
     balde: Balde,
-    ultimo_pedir_chave: Option<Instant>,
+    /// Último `pedir_chave` por destino (`None` = todos os emissores).
+    ultimo_pedir_chave: HashMap<Option<PeerId>, Instant>,
 }
 
 async fn conexao(estado: Arc<Estado>, socket: WebSocket, identidade: Option<Identidade>) {
@@ -708,7 +865,7 @@ async fn conexao(estado: Arc<Estado>, socket: WebSocket, identidade: Option<Iden
         saida,
         fechar: Arc::new(Notify::new()),
         dentro: None,
-        ultimo_pedir_chave: None,
+        ultimo_pedir_chave: HashMap::new(),
     };
     let fim = sessao.ler(&mut rx_ws).await;
     if fim.0 != 1000 {
@@ -739,6 +896,22 @@ async fn conexao(estado: Arc<Estado>, socket: WebSocket, identidade: Option<Iden
 }
 
 impl Sessao {
+    /// `pedir_chave` com limite de taxa por destino (no máximo um a cada 500 ms).
+    fn pedir_chave(&mut self, sala: &str, eu: PeerId, papel: Papel, emissor: Option<PeerId>) {
+        if papel != Papel::Espectador {
+            return;
+        }
+        let agora = Instant::now();
+        let pode = self
+            .ultimo_pedir_chave
+            .get(&emissor)
+            .is_none_or(|t| agora.saturating_duration_since(*t) >= PEDIR_CHAVE_MIN);
+        if pode {
+            self.ultimo_pedir_chave.insert(emissor, agora);
+            self.estado.pedir_chave(sala, eu, emissor);
+        }
+    }
+
     fn enviar(&self, m: DoServidor) {
         if let Err(mpsc::error::TrySendError::Full(_)) = self.saida.try_send(m) {
             self.fechar.notify_one();
@@ -859,15 +1032,17 @@ impl Sessao {
                 );
             }
             DoCliente::Sdp { para: None, sdp } => {
-                let enviado = self.estado.repasse.as_ref().is_some_and(|r| {
-                    r.enviar(ComandoRepasse::Oferta {
-                        sala,
+                let canal = self.estado.canal_repasse(&sala, eu, papel);
+                let enviado = match (&self.estado.repasse, canal) {
+                    (Some(r), Some(canal)) => r.enviar(ComandoRepasse::Oferta {
+                        sala: canal,
                         peer: eu,
                         papel,
                         sdp,
                         saida: self.saida.clone(),
-                    })
-                });
+                    }),
+                    _ => false,
+                };
                 if !enviado {
                     self.enviar(DoServidor::Recusado {
                         motivo: "repasse indisponível".into(),
@@ -885,15 +1060,10 @@ impl Sessao {
                     });
                 }
             }
-            DoCliente::PedirChave => {
-                let agora = Instant::now();
-                let pode = papel == Papel::Espectador
-                    && self
-                        .ultimo_pedir_chave
-                        .is_none_or(|t| agora.saturating_duration_since(t) >= PEDIR_CHAVE_MIN);
-                if pode {
-                    self.ultimo_pedir_chave = Some(agora);
-                    self.estado.pedir_chave(&sala, eu);
+            DoCliente::PedirChave => self.pedir_chave(&sala, eu, papel, None),
+            DoCliente::PedirChaveDe { emissor } => {
+                if self.estado.eh_emissor(&sala, emissor) {
+                    self.pedir_chave(&sala, eu, papel, Some(emissor));
                 }
             }
             DoCliente::Estatistica {

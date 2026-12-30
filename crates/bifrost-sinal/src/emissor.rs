@@ -12,6 +12,9 @@
 //!   direta). O resto (repasse, árvore) não sobrecarrega o upload de casa.
 //! - `saiu` e quem some de `filhos` saem do transmissor.
 //! - `pedir_chave` vira quadro-chave no codificador.
+//! - A sala pode ter várias transmissões ao mesmo tempo: o servidor manda a cada
+//!   emissor os próprios `filhos`, e `no_ar`/`fora_do_ar`/`rota_de` dos outros
+//!   emissores são ignorados aqui.
 //! - `rota: repasse` (o servidor pede para publicar também no repasse) por enquanto
 //!   só vai para o log e vira [`EventoEmissor::Rota`].
 //! - A conexão cai → todos os espectadores saem do transmissor (vão refazer a oferta
@@ -160,10 +163,14 @@ enum Fim {
 
 /// Recusas que passam sozinhas (vale tentar de novo).
 fn recusa_passageira(motivo: &str) -> bool {
-    // "a sala já tem emissor": a conexão antiga ainda não caiu do lado do servidor.
+    // "a sala já tem emissor" (servidor antigo, um emissor por sala) e "transmissões
+    // demais": a conexão antiga ainda não caiu do lado do servidor, ou alguém vai sair.
     matches!(
         motivo,
-        "a sala já tem emissor" | "servidor cheio" | "sala cheia"
+        "a sala já tem emissor"
+            | "a sala já tem transmissões demais"
+            | "servidor cheio"
+            | "sala cheia"
     )
 }
 
@@ -330,7 +337,12 @@ async fn sessao(
                         log::warn!("emissor: servidor avisou: {motivo}");
                         avisar(tx, EventoEmissor::Aviso { motivo });
                     }
-                    DoServidor::Bemvindo { .. } | DoServidor::Pong => {}
+                    // Outras transmissões da mesma sala: não mexem neste emissor.
+                    DoServidor::NoAr { .. }
+                    | DoServidor::ForaDoAr { .. }
+                    | DoServidor::RotaDe { .. }
+                    | DoServidor::Bemvindo { .. }
+                    | DoServidor::Pong => {}
                 }
             }
             ev = eventos_tx.recv_async() => {

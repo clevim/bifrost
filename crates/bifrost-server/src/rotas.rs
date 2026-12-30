@@ -28,6 +28,19 @@ pub struct Plano {
 pub trait PlanejadorRotas: Send + Sync {
     /// `outros` são os espectadores que já estão na sala (sem o novo).
     fn planejar(&self, outros: &[InfoEspectador], novo: &InfoEspectador) -> Plano;
+
+    /// Rota de `novo` até a transmissão de `emissor` (uma sala pode ter várias). Em
+    /// `outros`, `rota` é a rota de cada um até esse mesmo emissor. Por padrão, a
+    /// mesma regra de [`Self::planejar`] para cada emissor.
+    fn planejar_para(
+        &self,
+        emissor: PeerId,
+        outros: &[InfoEspectador],
+        novo: &InfoEspectador,
+    ) -> Plano {
+        let _ = emissor;
+        self.planejar(outros, novo)
+    }
 }
 
 /// Regra provisória: os primeiros `max_diretos` espectadores recebem direto

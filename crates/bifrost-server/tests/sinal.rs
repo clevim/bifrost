@@ -281,19 +281,159 @@ async fn rotas_quatro_diretos_e_repasse() {
         rota: Rota::Repasse,
         reserva: None
     }));
-    // Segundo emissor é recusado.
-    let mut e2 = Cliente::conectar(s.addr, None).await;
-    e2.mandar(&entrar_msg(
+    // Segundo emissor entra (várias transmissões na mesma sala): os espectadores
+    // ficam sabendo e ganham uma rota até ele.
+    let mut e2 = entrar(
+        s.addr,
+        None,
         &sala.sala,
         &sala.convite_emissor,
         Papel::Emissor,
         "e2",
+    )
+    .await;
+    let id_e2 = e2.id.unwrap();
+    let m = vs[0]
+        .esperar(|m| matches!(m, DoServidor::NoAr { emissor, .. } if *emissor == id_e2))
+        .await;
+    assert_eq!(
+        m,
+        DoServidor::NoAr {
+            emissor: id_e2,
+            nome: "e2".into()
+        }
+    );
+    let m = vs[0]
+        .esperar(|m| matches!(m, DoServidor::RotaDe { emissor, .. } if *emissor == id_e2))
+        .await;
+    assert!(matches!(m, DoServidor::RotaDe { emissor, rota: Rota::Direto, .. } if emissor == id_e2));
+    let filhos_e2 = e2
+        .esperar(|m| matches!(m, DoServidor::Filhos { .. }))
+        .await;
+    assert!(matches!(filhos_e2, DoServidor::Filhos { filhos } if filhos.len() == 4));
+    s.parar().await;
+}
+
+#[tokio::test]
+async fn varios_emissores_na_mesma_sala() {
+    let mut cfg = ConfigSinal::default();
+    cfg.limites.max_emissores_por_sala = 2;
+    let s = Servidor::subir(cfg, Arc::new(SemVerificacao), None).await;
+    let sala = s.estado.criar_sala(&dono()).unwrap();
+    let em = |n: &'static str| {
+        let (sala, conv) = (sala.sala.clone(), sala.convite_emissor.clone());
+        let addr = s.addr;
+        async move { entrar(addr, None, &sala, &conv, Papel::Emissor, n).await }
+    };
+    let mut a = em("Ana").await;
+    let id_a = a.id.unwrap();
+    // Espectador entra com um emissor no ar: recebe no_ar e rota_de dele.
+    let mut v = entrar(
+        s.addr,
+        None,
+        &sala.sala,
+        &sala.convite_espectador,
+        Papel::Espectador,
+        "v",
+    )
+    .await;
+    let id_v = v.id.unwrap();
+    let msgs = v.drenar(Duration::from_millis(300)).await;
+    assert!(msgs.contains(&DoServidor::NoAr {
+        emissor: id_a,
+        nome: "Ana".into()
+    }));
+    assert!(msgs.contains(&DoServidor::RotaDe {
+        emissor: id_a,
+        rota: Rota::Direto,
+        reserva: Some(Rota::Repasse)
+    }));
+    let mut b = em("Bia").await;
+    let id_b = b.id.unwrap();
+    let msgs = v.drenar(Duration::from_millis(300)).await;
+    assert!(msgs.contains(&DoServidor::NoAr {
+        emissor: id_b,
+        nome: "Bia".into()
+    }));
+    assert!(msgs.iter().any(
+        |m| matches!(m, DoServidor::RotaDe { emissor, rota: Rota::Direto, .. } if *emissor == id_b)
+    ));
+    // Cada emissor tem o espectador como filho.
+    for e in [&mut a, &mut b] {
+        let f = e.drenar(Duration::from_millis(300)).await;
+        assert!(f.contains(&DoServidor::Filhos {
+            filhos: vec![id_v]
+        }));
+    }
+    // Terceiro emissor passa do limite configurado.
+    let mut c = Cliente::conectar(s.addr, None).await;
+    c.mandar(&entrar_msg(
+        &sala.sala,
+        &sala.convite_emissor,
+        Papel::Emissor,
+        "Caio",
     ))
     .await;
     assert!(matches!(
-        e2.esperar(|_| true).await,
-        DoServidor::Recusado { .. }
+        c.esperar(|_| true).await,
+        DoServidor::Recusado { motivo } if motivo.contains("transmissões demais")
     ));
+
+    // SDP, candidato e pedido de chave vão só para o emissor certo.
+    v.mandar(&DoCliente::Sdp {
+        para: Some(id_b),
+        sdp: "oferta-b".into(),
+    })
+    .await;
+    v.mandar(&DoCliente::PedirChaveDe { emissor: id_b }).await;
+    let fb = b.drenar(Duration::from_millis(300)).await;
+    assert!(fb.contains(&DoServidor::Sdp {
+        de: Some(id_v),
+        sdp: "oferta-b".into()
+    }));
+    assert!(fb.contains(&DoServidor::PedirChave { de: id_v }));
+    let fa = a.drenar(Duration::from_millis(200)).await;
+    assert!(fa.is_empty(), "o emissor A recebeu o que era do B: {fa:?}");
+    // Pedido de chave a outro espectador (não emissor) é ignorado sem derrubar.
+    v.mandar(&DoCliente::PedirChaveDe { emissor: id_v }).await;
+    // O antigo (sem destino) vai para os dois.
+    v.mandar(&DoCliente::PedirChave).await;
+    assert!(a
+        .drenar(Duration::from_millis(300))
+        .await
+        .contains(&DoServidor::PedirChave { de: id_v }));
+    assert!(b
+        .drenar(Duration::from_millis(300))
+        .await
+        .contains(&DoServidor::PedirChave { de: id_v }));
+
+    // A sai do ar: o espectador recebe fora_do_ar e saiu; B segue no ar.
+    a.mandar(&DoCliente::Sair).await;
+    let msgs = v.drenar(Duration::from_millis(400)).await;
+    assert!(msgs.contains(&DoServidor::ForaDoAr { emissor: id_a }));
+    assert!(msgs.contains(&DoServidor::Saiu { quem: id_a }));
+    // Quem entra agora só vê B no ar.
+    let mut w = entrar(
+        s.addr,
+        None,
+        &sala.sala,
+        &sala.convite_espectador,
+        Papel::Espectador,
+        "w",
+    )
+    .await;
+    let msgs = w.drenar(Duration::from_millis(300)).await;
+    let no_ar: Vec<_> = msgs
+        .iter()
+        .filter(|m| matches!(m, DoServidor::NoAr { .. }))
+        .collect();
+    assert_eq!(
+        no_ar,
+        vec![&DoServidor::NoAr {
+            emissor: id_b,
+            nome: "Bia".into()
+        }]
+    );
     s.parar().await;
 }
 

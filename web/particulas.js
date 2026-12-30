@@ -1,10 +1,10 @@
-// Fundo de partículas reativas ao mouse (canvas 2D, sem bibliotecas).
-// Identidade visual: troque CORES (e as variáveis :root do estilo.css).
+// Fundo de partículas reativas ao mouse (canvas 2D, sem bibliotecas), nas cores do
+// espectro do Bifröst (as mesmas de CORES em app.js e de --espectro no estilo.css).
 "use strict";
 
 (() => {
-  /** Cores das partículas e das ligações (tiradas do ícone do app, provisórias). */
-  const CORES = ["#5a8dff", "#4fd6ee", "#9b6bff", "#46d9a6", "#e6efff"];
+  /** Cores das partículas e das ligações (o espectro do Bifröst). */
+  const CORES = ["#ff7a7a", "#ffc56b", "#7fe0a0", "#5ec4ff", "#a68bff"];
 
   const AJUSTES = {
     densidade: 11000,     // px² de tela por partícula
@@ -102,7 +102,7 @@
         const dx = a.x - b.x, dy = a.y - b.y;
         const d2 = dx * dx + dy * dy;
         if (d2 > dl2) continue;
-        let alfa = (1 - Math.sqrt(d2) / dl) * 0.22;
+        let alfa = (1 - Math.sqrt(d2) / dl) * 0.14;
         // Perto do mouse as ligações acendem.
         if (mouse.ativo) {
           const mx = (a.x + b.x) / 2 - mouse.x, my = (a.y + b.y) / 2 - mouse.y;
@@ -119,7 +119,7 @@
     }
     for (const p of particulas) {
       const c = rgb[p.c];
-      ctx.fillStyle = `rgba(${c[0]},${c[1]},${c[2]},0.85)`;
+      ctx.fillStyle = `rgba(${c[0]},${c[1]},${c[2]},0.7)`;
       ctx.beginPath();
       ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
       ctx.fill();

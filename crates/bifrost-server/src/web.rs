@@ -1,7 +1,7 @@
 //! A página de quem assiste (`web/` na raiz do repositório), embutida no binário.
 //!
 //! - `GET /` e `GET /sala/{id}`: a página (`index.html`).
-//! - `GET /web/{arquivo}`: CSS, JS e ícone.
+//! - `GET /web/{arquivo}`: CSS, JS, logo, ícone e a fonte (Instrument Sans, OFL).
 //!
 //! Tudo vai com CSP restritiva (só arquivos da própria origem, nada inline, nada
 //! externo), `Referrer-Policy: no-referrer` (o convite nunca vaza por Referer),
@@ -43,12 +43,34 @@ const ARQUIVOS: &[(&str, &str, &[u8])] = &[
         "image/svg+xml",
         include_bytes!("../../../web/icone.svg"),
     ),
+    // Logo e ícone da aba (cópias de `assets/`).
+    (
+        "logo.png",
+        "image/png",
+        include_bytes!("../../../web/logo.png"),
+    ),
+    (
+        "favicon.png",
+        "image/png",
+        include_bytes!("../../../web/favicon.png"),
+    ),
+    // Instrument Sans (OFL), servida daqui: nada de Google Fonts (CSP, privacidade).
+    (
+        "instrument-sans.woff2",
+        "font/woff2",
+        include_bytes!("../../../web/instrument-sans.woff2"),
+    ),
+    (
+        "instrument-sans-OFL.txt",
+        "text/plain; charset=utf-8",
+        include_bytes!("../../../web/instrument-sans-OFL.txt"),
+    ),
 ];
 
 /// Política de conteúdo: só a própria origem; o WebSocket (`ws:`/`wss:` da mesma
 /// origem) entra em `connect-src 'self'` (CSP nível 3).
 pub const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
-    img-src 'self' data:; connect-src 'self'; media-src 'self' blob:; \
+    img-src 'self' data:; font-src 'self'; connect-src 'self'; media-src 'self' blob:; \
     base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 /// Rotas da página (sem estado; entram no roteador do [`crate::sinal::Estado`]).
