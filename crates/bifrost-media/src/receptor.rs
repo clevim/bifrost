@@ -1083,7 +1083,7 @@ impl Laco {
                 c.quadros_ant = (q, agora);
                 let n = self.comp.atraso_n.swap(0, Ordering::Relaxed);
                 let soma = self.comp.atraso_soma.swap(0, Ordering::Relaxed);
-                let atraso_ms = (n > 0).then(|| soma as f32 / n as f32 / 1e6);
+                let atraso_ms = (n > 0).then_some(soma as f32 / n as f32 / 1e6);
                 let rtt = s
                     .rtt
                     .or_else(|| {

@@ -1,0 +1,4 @@
+# Mesma versão do Rust aqui, no CI e em quem compila, para o clippy não mudar de uma hora para outra.
+[toolchain]
+channel = "1.101.0"
+components = ["clippy", "rustfmt"]
