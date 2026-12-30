@@ -1,7 +1,22 @@
 [package]
 name = "bifrost-media"
+description = "Codificação (GStreamer: VA-API/NVENC/QSV/x264 + Opus) e envio WebRTC por str0m"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
+bifrost-audio.workspace = true
+gstreamer = "0.25"
+gstreamer-app = "0.25"
+gstreamer-video = "0.25"
+# Mesmo glib do gstreamer 0.25; v2_74 para validar valores de propriedade sem pânico.
+glib = { version = "0.22", features = ["v2_74"] }
+str0m = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
+flume = "0.12"
+thiserror = "2"
+log = "0.4"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+[dev-dependencies]
+env_logger = "0.11"

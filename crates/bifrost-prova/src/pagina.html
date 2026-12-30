@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Bifrost v2 — prova 1</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; font: 14px/1.4 system-ui, sans-serif; background: #0d0b14; color: #e7e3f2; }
+  header { padding: 12px 16px; display: flex; gap: 12px; align-items: center; border-bottom: 1px solid #2a2440; }
+  h1 { font-size: 16px; margin: 0; font-weight: 600; }
+  button { background: #6d4cff; color: #fff; border: 0; border-radius: 6px; padding: 6px 14px; font: inherit; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  main { display: grid; grid-template-columns: 1fr 340px; gap: 16px; padding: 16px; }
+  video { width: 100%; background: #000; border-radius: 8px; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  td { padding: 3px 4px; border-bottom: 1px solid #1f1a30; vertical-align: top; }
+  td:first-child { color: #a59cc4; white-space: nowrap; }
+  #estado { color: #a59cc4; }
+  .ok { color: #7ee3a1; } .ruim { color: #ff8a8a; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Bifrost v2 · prova 1 (Linux → navegador)</h1>
+  <button id="conectar">Conectar</button>
+  <button id="som" disabled>Ligar som</button>
+  <span id="estado">desconectado</span>
+</header>
+<main>
+  <div>
+    <video id="video" autoplay playsinline muted></video>
+    <audio id="mic" autoplay></audio>
+  </div>
+  <table id="tabela"><tbody></tbody></table>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const linhas = {};
+function mostrar(chave, valor, classe) {
+  if (!linhas[chave]) {
+    const tr = document.createElement("tr");
+    tr.innerHTML = "<td></td><td></td>";
+    tr.firstChild.textContent = chave;
+    $("tabela").tBodies[0].appendChild(tr);
+    linhas[chave] = tr.lastChild;
+  }
+  linhas[chave].textContent = valor;
+  linhas[chave].className = classe || "";
+}
+
+let pc = null;
+let anterior = {};
+
+async function conectar() {
+  $("conectar").disabled = true;
+  pc = new RTCPeerConnection();
+  pc.addTransceiver("video", { direction: "recvonly" });
+  pc.addTransceiver("audio", { direction: "recvonly" }); // som dos programas
+  pc.addTransceiver("audio", { direction: "recvonly" }); // microfone (se houver)
+  const tela = new MediaStream();
+  let audios = 0;
+  pc.ontrack = (e) => {
+    if (e.track.kind === "video" || audios++ === 0) {
+      tela.addTrack(e.track);
+      $("video").srcObject = tela;
+    } else {
+      $("mic").srcObject = new MediaStream([e.track]);
+    }
+  };
+  pc.onconnectionstatechange = () => {
+    $("estado").textContent = pc.connectionState;
+    $("estado").className = pc.connectionState === "connected" ? "ok" : (pc.connectionState === "failed" ? "ruim" : "");
+  };
+  const offer = await pc.createOffer();
+  // Sem stereo=1 no SDP de quem recebe, o Chrome mistura o Opus para mono.
+  offer.sdp = offer.sdp.replace(/useinbandfec=1/g, "useinbandfec=1;stereo=1;sprop-stereo=1");
+  await pc.setLocalDescription(offer);
+  const r = await fetch("/offer", { method: "POST", headers: { "Content-Type": "application/sdp" }, body: pc.localDescription.sdp });
+  if (!r.ok) { $("estado").textContent = "erro: " + await r.text(); $("estado").className = "ruim"; return; }
+  await pc.setRemoteDescription({ type: "answer", sdp: await r.text() });
+  $("som").disabled = false;
+  setInterval(estatisticas, 1000);
+}
+
+async function estatisticas() {
+  if (!pc) return;
+  const s = await pc.getStats();
+  const porId = {};
+  s.forEach((r) => (porId[r.id] = r));
+  let rtt = null, jitterVideo = null, decod = null, audioN = 0;
+  s.forEach((r) => {
+    if (r.type === "candidate-pair" && (r.nominated || r.selected) && r.state === "succeeded" && r.currentRoundTripTime !== undefined) {
+      rtt = r.currentRoundTripTime * 1000;
+      const local = porId[r.localCandidateId], remoto = porId[r.remoteCandidateId];
+      if (local && remoto) mostrar("par ICE", `${local.candidateType} → ${remoto.address || remoto.ip}:${remoto.port} (${remoto.candidateType})`);
+    }
+    if (r.type !== "inbound-rtp") return;
+    const ant = anterior[r.id];
+    const dt = ant ? (r.timestamp - ant.timestamp) / 1000 : 0;
+    const kbps = ant && dt > 0 ? ((r.bytesReceived - ant.bytesReceived) * 8 / dt / 1000).toFixed(0) : "…";
+    const codec = porId[r.codecId];
+    const nomeCodec = codec ? `${codec.mimeType} ${codec.sdpFmtpLine || ""}` : "?";
+    if (r.kind === "video") {
+      mostrar("vídeo codec", nomeCodec);
+      mostrar("vídeo", `${r.frameWidth || "?"}×${r.frameHeight || "?"} @ ${r.framesPerSecond ?? 0} fps`);
+      mostrar("vídeo bitrate", `${kbps} kbit/s`);
+      mostrar("quadros (dec/perd/cong.)", `${r.framesDecoded ?? 0} / ${r.framesDropped ?? 0} / ${r.freezeCount ?? 0}`);
+      mostrar("pacotes perdidos (vídeo)", `${r.packetsLost ?? 0}`);
+      mostrar("quadros-chave", `${r.keyFramesDecoded ?? "?"}`);
+      if (r.jitterBufferEmittedCount) jitterVideo = (r.jitterBufferDelay / r.jitterBufferEmittedCount) * 1000;
+      if (r.framesDecoded && ant && r.framesDecoded > ant.framesDecoded)
+        decod = ((r.totalDecodeTime - ant.totalDecodeTime) / (r.framesDecoded - ant.framesDecoded)) * 1000;
+    } else {
+      const nome = audioN++ === 0 ? "áudio" : "microfone";
+      if (!r.bytesReceived) { mostrar(nome, "sem pacotes"); }
+      else mostrar(nome, `${nomeCodec} · ${kbps} kbit/s · ocultados ${r.concealedSamples ?? 0}`);
+    }
+    anterior[r.id] = r;
+  });
+  if (rtt !== null) mostrar("RTT", `${rtt.toFixed(1)} ms`);
+  if (jitterVideo !== null) mostrar("jitter buffer (vídeo)", `${jitterVideo.toFixed(1)} ms`);
+  if (decod !== null) mostrar("decodificação", `${decod.toFixed(1)} ms/quadro`);
+  if (rtt !== null && jitterVideo !== null) {
+    const lat = rtt / 2 + jitterVideo + (decod || 0);
+    mostrar("latência de rede+tocador (estim.)", `${lat.toFixed(0)} ms`, lat < 150 ? "ok" : (lat > 400 ? "ruim" : ""));
+  }
+  try {
+    const i = await (await fetch("/info")).json();
+    mostrar("codificador (emissor)", `${i.codificador}${i.hardware ? " (hardware)" : " (CPU)"}`);
+    mostrar("emissor: quadros / iguais pulados", `${i.quadros_video} / ${i.iguais_descartados}`);
+    mostrar("emissor: fonte", i.fonte);
+  } catch (_) {}
+}
+
+$("conectar").onclick = () => conectar().catch((e) => { $("estado").textContent = "erro: " + e; $("estado").className = "ruim"; });
+$("som").onclick = () => { $("video").muted = false; $("video").play(); $("som").disabled = true; };
+</script>
+</body>
+</html>

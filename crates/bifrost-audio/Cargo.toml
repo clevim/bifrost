@@ -1,7 +1,17 @@
 [package]
 name = "bifrost-audio"
+description = "Áudio do sistema e por programa (PipeWire no Linux), em blocos de 10 ms para o Opus"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
+flume = "0.12"
+thiserror = "2"
+log = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["time"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+pipewire = "0.10"

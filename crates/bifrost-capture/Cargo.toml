@@ -1,7 +1,17 @@
 [package]
 name = "bifrost-capture"
+description = "Tela e câmera: portal xdg-desktop-portal + PipeWire no Linux, movido por quadros"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
+thiserror = "2"
+log = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["time"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "screencast", "camera", "pipewire"] }
+pipewire = { version = "0.10", features = ["v0_3_65"] }
