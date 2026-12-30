@@ -1,7 +1,41 @@
 [package]
 name = "bifrost-app"
+description = "Bifrost: transmita a tela, o som dos programas e a câmera, e assista quem está no ar"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "bifrost"
+path = "src/main.rs"
+
 [dependencies]
+bifrost-fx = { path = "../bifrost-fx" }
+# tokio: as tarefas do iced rodam no runtime do tokio, onde a sinalização vive.
+# canvas: logo animada e grafo; svg: ícones; advanced: widget próprio do vídeo.
+iced = { version = "0.14", features = ["tokio", "canvas", "svg", "advanced"] }
+bytemuck = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+futures = "0.3"
+flume = "0.12"
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
+log = "0.4"
+env_logger = "0.11"
+thiserror = "2"
+serde_json = "1"
+png = "0.18"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+bifrost-core.workspace = true
+bifrost-media.workspace = true
+bifrost-audio.workspace = true
+bifrost-capture.workspace = true
+bifrost-sinal = { path = "../bifrost-sinal" }
+
+[target.'cfg(windows)'.dependencies]
+bifrost-win = { path = "../bifrost-win" }
+
+[dev-dependencies]
+# Só para conferir a logo vetorial contra o PNG (exemplo `comparar_logo`).
+resvg = "0.45"
