@@ -1,0 +1,8 @@
+[package]
+name = "bifrost-win"
+description = "Captura de tela, áudio por processo e codificação no Windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
