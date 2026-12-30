@@ -1,0 +1,37 @@
+{
+  "descricao": "Vetores do formato de quadro e2e v1 do Bifrost (ver crates/bifrost-core/src/e2e.rs). Bytes em hex; 'numero' em texto decimal porque u64 não cabe em Number do JS. A chave privada Ed25519 é a 'semente' de 32 bytes (RFC 8032). Para conferir na web: importar a chave pública, verificar a assinatura (últimos 64 bytes) sobre o resto, derivar chave_aes/base_nonce com HKDF e decifrar com AES-GCM usando o cabeçalho (15 primeiros bytes) como additionalData.",
+  "casos": [
+    {
+      "base_nonce": "38141a0d83049d11d4905c44",
+      "cabecalho": "010100000000070000011f71fb04cb",
+      "chave_aes": "4a7dee069846016b62b3572a653a1fd1",
+      "chave_publica": "29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7",
+      "epoca": 7,
+      "faixa": 0,
+      "nonce": "38141a0d83049c0ea56b588f",
+      "numero": "1234567890123",
+      "payload": "426966726f73742076323a2071756164726f206465207465737465",
+      "payload_texto": "Bifrost v2: quadro de teste",
+      "quadro": "010100000000070000011f71fb04cb8b39c3588e626ab888fdac427b4c02735a749f29658d808239894f7b4c641050181279b0236a6997f4a29bb85c73235cb5f3ed42f6411a45c5e44a560f56fd308dfd681c9e15a4244055ef869ba5eef5ac68b44fb03bb6a05d7e8eb1bb8eb211368a48edab8a8e49b52e0c",
+      "quadro_chave": true,
+      "segredo_epoca": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "semente_ed25519": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
+    },
+    {
+      "base_nonce": "0f25fd25abd3e2d976d990c2",
+      "cabecalho": "0100ffffffffffffffffffffffffff",
+      "chave_aes": "e2ec0b64c43b600312afd58c2a55b6fc",
+      "chave_publica": "dde3bccec7f3a66a1115f45d720f4dc135c3ae7c4e22dca38fdb1efd6a495ff8",
+      "epoca": 4294967295,
+      "faixa": 255,
+      "nonce": "0f25fdda542c1d2689266f3d",
+      "numero": "18446744073709551615",
+      "payload": "",
+      "payload_texto": "",
+      "quadro": "0100ffffffffffffffffffffffffffd8c97ac3c55fd77c4fe555a892b9ad6d3eac0c60c341c7092a18c8ac43ac91acc7b52050addfb625a932e763e6d9521b46ed4b500c0f166302c9a126d89f00a3ec31313b988ec053e8d5c6ddf89aad0d",
+      "quadro_chave": false,
+      "segredo_epoca": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+      "semente_ed25519": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf"
+    }
+  ]
+}
