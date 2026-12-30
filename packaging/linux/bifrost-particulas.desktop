@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Bifrost partículas
+Comment=Demonstração das partículas reativas ao mouse do Bifrost v2
+Exec=bifrost-particulas
+Icon=bifrost
+Terminal=false
+Categories=AudioVideo;

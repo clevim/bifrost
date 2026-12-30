@@ -26,3 +26,22 @@ tokio = { version = "1", features = ["rt"] }
 
 [dev-dependencies]
 str0m = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
+
+# Pacote .deb (cargo-deb), montado no CI.
+[package.metadata.deb]
+name = "bifrost"
+maintainer = "Clevs"
+copyright = "Clevs"
+extended-description = "Bifrost v2: transmissão de tela, câmera e áudio do sistema. Provas da etapa 0."
+section = "video"
+depends = "pipewire, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-pipewire, xdg-desktop-portal, libvulkan1"
+recommends = "gstreamer1.0-plugins-ugly, gstreamer1.0-vaapi"
+assets = [
+    ["target/release/bifrost-prova", "usr/bin/", "755"],
+    ["target/release/bifrost-server", "usr/bin/", "755"],
+    ["target/release/examples/janela", "usr/bin/bifrost-particulas", "755"],
+    ["../../packaging/linux/bifrost-prova.desktop", "usr/share/applications/", "644"],
+    ["../../packaging/linux/bifrost-particulas.desktop", "usr/share/applications/", "644"],
+    ["../../packaging/linux/bifrost.png", "usr/share/icons/hicolor/512x512/apps/", "644"],
+    ["COMO-TESTAR.md", "usr/share/doc/bifrost/", "644"],
+]

@@ -1,2 +1,9 @@
 /target
 *.log
+
+/dist
+/AppDir
+/ferramentas
+packaging/arch/src
+packaging/arch/pkg
+*.pkg.tar.zst
