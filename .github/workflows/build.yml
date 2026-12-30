@@ -86,20 +86,6 @@ jobs:
           install -m755 $R/bifrost-server AppDir/usr/bin/
           install -m755 $R/examples/janela AppDir/usr/bin/bifrost-particulas
           install -m644 crates/bifrost-prova/COMO-TESTAR.md AppDir/usr/share/doc/bifrost/
-          # AppRun próprio: sem argumentos abre a prova; "particulas" ou "servidor" escolhem os outros.
-          cat > AppDir/AppRun <<'APPRUN'
-          #!/bin/sh
-          AQUI="$(dirname "$(readlink -f "$0")")"
-          [ -f "$AQUI/apprun-hooks/linuxdeploy-plugin-gstreamer.sh" ] && . "$AQUI/apprun-hooks/linuxdeploy-plugin-gstreamer.sh"
-          case "$1" in
-            particulas) shift; exec "$AQUI/usr/bin/bifrost-particulas" "$@" ;;
-            servidor)   shift; exec "$AQUI/usr/bin/bifrost-server" "$@" ;;
-            "")         exec "$AQUI/usr/bin/bifrost-prova" linux-navegador ;;
-            *)          exec "$AQUI/usr/bin/bifrost-prova" "$@" ;;
-          esac
-          APPRUN
-          sed -i 's/^          //' AppDir/AppRun
-          chmod +x AppDir/AppRun
           export ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1
           export GSTREAMER_INCLUDE_BAD_PLUGINS=1
           export LINUXDEPLOY_OUTPUT_VERSION="${GITHUB_REF_NAME//\//-}"
@@ -109,7 +95,7 @@ jobs:
             -e AppDir/usr/bin/bifrost-particulas \
             -d packaging/linux/bifrost-prova.desktop \
             -i packaging/linux/bifrost.png \
-            --custom-apprun AppDir/AppRun \
+            --custom-apprun packaging/linux/AppRun \
             --plugin gstreamer \
             --output appimage
           mkdir -p dist
