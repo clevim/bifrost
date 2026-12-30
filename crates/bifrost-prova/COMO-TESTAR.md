@@ -7,12 +7,17 @@ janela minimizada e com latência baixa.**
 ## 1. Pacotes (pacman)
 
 ```sh
-sudo pacman -S --needed rust clang pkgconf cmake nasm \
+sudo pacman -Syu --needed rust clang llvm-libs pkgconf cmake nasm \
   pipewire libpipewire wireplumber \
   gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly \
   gst-plugin-pipewire gst-plugin-va gst-libav \
   libva-utils xdg-desktop-portal
 ```
+
+Use `-Syu` (sistema todo atualizado junto). No Arch/CachyOS, instalar ou atualizar só o
+`clang` com `-S` deixa ele numa versão diferente do `llvm-libs`, e o build quebra no
+`bindgen` com `Unable to find libclang ... libLLVM.so.NN: cannot open shared object file`.
+Confira com `pacman -Q clang llvm-libs`: as duas versões precisam ser iguais.
 
 Mais o portal da sua sessão (pelo menos um):
 
