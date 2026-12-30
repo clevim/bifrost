@@ -1,10 +1,9 @@
 #!/bin/sh
-# AppRun do Bifrost: sem argumentos abre a prova 1; "particulas" ou "servidor" escolhem os outros.
+# AppRun do Bifrost: sem argumentos abre o app; "prova" e "servidor" abrem as ferramentas.
 AQUI="$(dirname "$(readlink -f "$0")")"
 [ -f "$AQUI/apprun-hooks/linuxdeploy-plugin-gstreamer.sh" ] && . "$AQUI/apprun-hooks/linuxdeploy-plugin-gstreamer.sh"
 case "$1" in
-  particulas) shift; exec "$AQUI/usr/bin/bifrost-particulas" "$@" ;;
-  servidor)   shift; exec "$AQUI/usr/bin/bifrost-server" "$@" ;;
-  "")         exec "$AQUI/usr/bin/bifrost-prova" linux-navegador ;;
-  *)          exec "$AQUI/usr/bin/bifrost-prova" "$@" ;;
+  prova)    shift; exec "$AQUI/usr/bin/bifrost-prova" "$@" ;;
+  servidor) shift; exec "$AQUI/usr/bin/bifrost-server" "$@" ;;
+  *)        exec "$AQUI/usr/bin/bifrost" "$@" ;;
 esac

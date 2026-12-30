@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Bifröst
+GenericName=Transmissão de tela
+Comment=Transmita a tela, o som dos programas e a câmera, e assista quem está no ar
+Exec=bifrost
+Icon=bifrost
+Terminal=false
+Categories=AudioVideo;Network;
+StartupWMClass=bifrost

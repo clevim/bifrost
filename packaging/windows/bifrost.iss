@@ -1,8 +1,8 @@
 ; Instalador do Bifrost v2 para Windows (Inno Setup 6).
-; Compilado no CI com: iscc /DVersao=0.1.0 /DOrigem=<pasta com os .exe> packaging\windows\bifrost.iss
+; Compilado no CI com: iscc /DVersao=0.2.0 /DOrigem=<pasta com os .exe> packaging\windows\bifrost.iss
 
 #ifndef Versao
-  #define Versao "0.1.0"
+  #define Versao "0.2.0"
 #endif
 #ifndef Origem
   #define Origem "..\..\dist\windows"
@@ -18,7 +18,7 @@ DefaultGroupName=Bifrost
 OutputBaseFilename=Bifrost-{#Versao}-windows-instalador
 OutputDir=..\..\dist
 SetupIconFile=bifrost.ico
-UninstallDisplayIcon={app}\bifrost-particulas.exe
+UninstallDisplayIcon={app}\Bifrost.exe
 Compression=lzma2
 SolidCompression=yes
 ArchitecturesAllowed=x64compatible
@@ -29,11 +29,15 @@ WizardStyle=modern
 [Languages]
 Name: "pt"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
 
+[Tasks]
+Name: "atalho"; Description: "Criar atalho na área de trabalho"
+
 [Files]
 Source: "{#Origem}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
 
 [Icons]
-Name: "{group}\Bifrost partículas"; Filename: "{app}\bifrost-particulas.exe"
+Name: "{group}\Bifröst"; Filename: "{app}\Bifrost.exe"
+Name: "{autodesktop}\Bifröst"; Filename: "{app}\Bifrost.exe"; Tasks: atalho
 Name: "{group}\Bifrost prova (Windows)"; Filename: "{cmd}"; Parameters: "/k ""{app}\bifrost-prova-windows.exe"" --listar"; WorkingDir: "{userdocs}"
 Name: "{group}\Como testar"; Filename: "{app}\COMO-TESTAR.md"
 Name: "{group}\Desinstalar Bifrost"; Filename: "{uninstallexe}"

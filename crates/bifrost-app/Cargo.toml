@@ -39,3 +39,22 @@ bifrost-win = { path = "../bifrost-win" }
 [dev-dependencies]
 # Só para conferir a logo vetorial contra o PNG (exemplo `comparar_logo`).
 resvg = "0.45"
+
+# Pacote .deb (cargo-deb), montado no CI.
+[package.metadata.deb]
+name = "bifrost"
+maintainer = "Clevs"
+copyright = "Clevs"
+extended-description = "Bifröst: transmita a tela, o som dos programas e a câmera, e assista quem está no ar."
+section = "video"
+depends = "pipewire, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-libav, gstreamer1.0-pipewire, xdg-desktop-portal, libvulkan1"
+recommends = "gstreamer1.0-plugins-ugly, gstreamer1.0-vaapi"
+assets = [
+    ["target/release/bifrost", "usr/bin/", "755"],
+    ["target/release/bifrost-prova", "usr/bin/", "755"],
+    ["target/release/bifrost-server", "usr/bin/", "755"],
+    ["../../packaging/linux/bifrost.desktop", "usr/share/applications/", "644"],
+    ["../../packaging/linux/bifrost.png", "usr/share/icons/hicolor/128x128/apps/", "644"],
+    ["../../assets/logo.svg", "usr/share/icons/hicolor/scalable/apps/bifrost.svg", "644"],
+    ["../bifrost-prova/COMO-TESTAR.md", "usr/share/doc/bifrost/", "644"],
+]

@@ -1,9 +1,9 @@
 # Pacote do Bifrost v2 para Arch/CachyOS, montado a partir do código deste repositório.
 # No CI: `makepkg -f` dentro de packaging/arch (o código fica dois níveis acima).
 pkgname=bifrost
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
-pkgdesc="Bifrost v2: transmissão de tela, câmera e áudio do sistema (provas da etapa 0)"
+pkgdesc="Bifröst: transmita a tela, o som dos programas e a câmera, e assista quem está no ar"
 arch=('x86_64')
 url="https://github.com/clevim/bifrost"
 license=('MIT')
@@ -19,8 +19,7 @@ options=('!lto' '!debug')
 build() {
   cd "$startdir/../.."
   export CARGO_TARGET_DIR="$srcdir/target"
-  cargo build --release --locked -p bifrost-prova -p bifrost-server
-  cargo build --release --locked -p bifrost-fx --example janela
+  cargo build --release --locked -p bifrost-app -p bifrost-prova -p bifrost-server
 }
 
 package() {
@@ -28,9 +27,10 @@ package() {
   local t="$srcdir/target/release"
   install -Dm755 "$t/bifrost-prova" "$pkgdir/usr/bin/bifrost-prova"
   install -Dm755 "$t/bifrost-server" "$pkgdir/usr/bin/bifrost-server"
-  install -Dm755 "$t/examples/janela" "$pkgdir/usr/bin/bifrost-particulas"
-  install -Dm644 packaging/linux/bifrost-prova.desktop "$pkgdir/usr/share/applications/bifrost-prova.desktop"
-  install -Dm644 packaging/linux/bifrost-particulas.desktop "$pkgdir/usr/share/applications/bifrost-particulas.desktop"
-  install -Dm644 packaging/linux/bifrost.png "$pkgdir/usr/share/icons/hicolor/512x512/apps/bifrost.png"
+  install -Dm755 "$t/bifrost" "$pkgdir/usr/bin/bifrost"
+  install -Dm644 packaging/linux/bifrost.desktop "$pkgdir/usr/share/applications/bifrost.desktop"
+  install -Dm644 packaging/linux/bifrost.png "$pkgdir/usr/share/icons/hicolor/128x128/apps/bifrost.png"
+  install -Dm644 assets/logo.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/bifrost.svg"
+  install -Dm644 assets/fontes/OFL.txt "$pkgdir/usr/share/licenses/bifrost/InstrumentSans-OFL.txt"
   install -Dm644 crates/bifrost-prova/COMO-TESTAR.md "$pkgdir/usr/share/doc/bifrost/COMO-TESTAR.md"
 }

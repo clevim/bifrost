@@ -1,8 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=Bifrost (prova)
-Comment=Transmite tela e áudio de um programa para o navegador (prova 1 do Bifrost v2)
-Exec=bifrost-prova linux-navegador
-Icon=bifrost
-Terminal=true
-Categories=AudioVideo;Network;

@@ -65,12 +65,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build
         run: |
-          cargo build --release --locked -p bifrost-prova -p bifrost-server
-          cargo build --release --locked -p bifrost-fx --example janela
+          cargo build --release --locked -p bifrost-app -p bifrost-prova -p bifrost-server
       - name: Pacote .deb
         run: |
           cargo install cargo-deb --locked --version ^2
-          cargo deb --no-build --no-strip -p bifrost-prova -o dist/
+          cargo deb --no-build --no-strip -p bifrost-app -o dist/
       - name: AppImage
         run: |
           set -eux
@@ -84,7 +83,7 @@ jobs:
           mkdir -p AppDir/usr/bin AppDir/usr/share/doc/bifrost
           install -m755 $R/bifrost-prova AppDir/usr/bin/
           install -m755 $R/bifrost-server AppDir/usr/bin/
-          install -m755 $R/examples/janela AppDir/usr/bin/bifrost-particulas
+          install -m755 $R/bifrost AppDir/usr/bin/
           install -m644 crates/bifrost-prova/COMO-TESTAR.md AppDir/usr/share/doc/bifrost/
           export ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1
           export GSTREAMER_INCLUDE_BAD_PLUGINS=1
@@ -92,8 +91,8 @@ jobs:
           ./ferramentas/linuxdeploy-x86_64.AppImage --appdir AppDir \
             -e AppDir/usr/bin/bifrost-prova \
             -e AppDir/usr/bin/bifrost-server \
-            -e AppDir/usr/bin/bifrost-particulas \
-            -d packaging/linux/bifrost-prova.desktop \
+            -e AppDir/usr/bin/bifrost \
+            -d packaging/linux/bifrost.desktop \
             -i packaging/linux/bifrost.png \
             --custom-apprun packaging/linux/AppRun \
             --plugin gstreamer \
@@ -142,18 +141,18 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Clippy do bifrost-win
-        run: cargo clippy -p bifrost-win --all-targets --locked -- -D warnings
+        run: cargo clippy -p bifrost-win -p bifrost-app --all-targets --locked -- -D warnings
       - name: Build
         run: |
+          cargo build --release --locked -p bifrost-app
           cargo build --release --locked -p bifrost-win --example prova_windows
-          cargo build --release --locked -p bifrost-fx --example janela
       - name: Pasta do portable
         shell: pwsh
         run: |
           $d = "dist/windows"
           New-Item -ItemType Directory -Force $d | Out-Null
           Copy-Item target/release/examples/prova_windows.exe "$d/bifrost-prova-windows.exe"
-          Copy-Item target/release/examples/janela.exe "$d/bifrost-particulas.exe"
+          Copy-Item target/release/bifrost.exe "$d/Bifrost.exe"
           Copy-Item crates/bifrost-win/COMO-TESTAR.md "$d/COMO-TESTAR.md"
           Compress-Archive -Path "$d/*" -DestinationPath "dist/Bifrost-windows-portable.zip"
       - name: Instalador (Inno Setup)
@@ -161,7 +160,8 @@ jobs:
         run: |
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; }
-          & $iscc "/DVersao=0.1.0" "/DOrigem=$PWD\dist\windows" packaging\windows\bifrost.iss
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          & $iscc "/DVersao=$v" "/DOrigem=$PWD\dist\windows" packaging\windows\bifrost.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
