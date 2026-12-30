@@ -5,6 +5,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Receptor nativo de quadros direto no pipewire-rs. Desligado por padrão: o pipewire-rs
+# roda o bindgen no build e precisa do clang/libclang do sistema. O caminho padrão entrega
+# o fd + nó do portal para o `pipewiresrc` do GStreamer.
+pipewire-nativo = ["dep:pipewire"]
+
 [dependencies]
 thiserror = "2"
 log = "0.4"
@@ -13,5 +19,8 @@ log = "0.4"
 rustix = { version = "1", features = ["time"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ashpd = { version = "0.14", default-features = false, features = ["tokio", "screencast", "camera", "pipewire"] }
-pipewire = { version = "0.10", features = ["v0_3_65"] }
+# Sem o recurso `pipewire` do ashpd (ele puxa o pipewire-rs e o bindgen).
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "screencast", "camera"] }
+# Lista as câmeras do remote do portal (pipewiredeviceprovider); sem bindgen.
+gstreamer = "0.25"
+pipewire = { version = "0.10", features = ["v0_3_65"], optional = true }

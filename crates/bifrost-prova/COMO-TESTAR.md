@@ -7,17 +7,21 @@ janela minimizada e com latência baixa.**
 ## 1. Pacotes (pacman)
 
 ```sh
-sudo pacman -Syu --needed rust clang llvm-libs pkgconf cmake nasm \
+sudo pacman -Syu --needed rust base-devel pkgconf cmake nasm \
   pipewire libpipewire wireplumber \
   gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly \
   gst-plugin-pipewire gst-plugin-va gst-libav \
   libva-utils xdg-desktop-portal
 ```
 
-Use `-Syu` (sistema todo atualizado junto). No Arch/CachyOS, instalar ou atualizar só o
-`clang` com `-S` deixa ele numa versão diferente do `llvm-libs`, e o build quebra no
-`bindgen` com `Unable to find libclang ... libLLVM.so.NN: cannot open shared object file`.
-Confira com `pacman -Q clang llvm-libs`: as duas versões precisam ser iguais.
+O build **não precisa de clang/libclang**: nada no caminho padrão roda o `bindgen` (o
+erro `Unable to find libclang ... libLLVM.so.NN: cannot open shared object file` não
+acontece mais). O `pw-dump` e o `pw-link`, que o Bifrost usa para achar os programas com
+som e ligar o áudio deles, vêm no pacote `pipewire`.
+
+Só a feature opcional `pipewire-nativo` (implementação antiga direto no crate `pipewire`,
+desligada por padrão) precisa de `clang` e `llvm-libs`, na mesma versão
+(`pacman -Q clang llvm-libs`).
 
 Mais o portal da sua sessão (pelo menos um):
 
@@ -103,7 +107,8 @@ senão o som volta em laço.
 pw-link -l | grep -A2 bifrost-captura     # links programa -> bifrost-captura-programas:input_FL/FR
 ```
 
-Os links só existem enquanto a prova roda (`object.linger=false`): fechou, sumiram.
+Os links só existem enquanto a prova roda: ao parar ela apaga os links (`pw-link -d`), e
+se ela cair o PipeWire apaga o nó de captura junto com todos os links que chegam nele.
 
 ## 5. O que observar para dizer que **passou**
 
@@ -148,6 +153,8 @@ Os links só existem enquanto a prova roda (`object.linger=false`): fechou, sumi
   o ambiente para o portal (Hyprland: `exec-once = dbus-update-activation-environment
   --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP`).
 - `falta o elemento opusenc` → `gst-plugins-base` incompleto.
-- `pipewiresrc` não existe → `gst-plugin-pipewire`.
+- `pipewiresrc` não existe (ou `pipewiredeviceprovider não encontrado` com `--camera`) →
+  `gst-plugin-pipewire`.
+- `pw-dump não encontrado` / `pw-link não encontrado` → pacote `pipewire`.
 - Logs detalhados: `RUST_LOG=debug bp linux-navegador …`; do GStreamer:
   `GST_DEBUG=3,pipewiresrc:5,vah264enc:4`.

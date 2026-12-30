@@ -232,10 +232,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b60a01f4fbcba6a522ec4d285893bd0ce36f5987a8b3bf636e6aeb2d2acdf8ac"
 dependencies = [
  "bitflags 2.13.3",
- "futures-channel",
  "futures-util",
  "getrandom 0.4.4",
- "pipewire",
  "serde",
  "serde_repr",
  "tokio",
@@ -421,9 +419,12 @@ name = "bifrost-audio"
 version = "0.1.0"
 dependencies = [
  "flume",
+ "gstreamer",
+ "gstreamer-app",
  "log",
  "pipewire",
  "rustix 1.1.7",
+ "serde_json",
  "thiserror 2.0.27",
 ]
 
@@ -432,6 +433,7 @@ name = "bifrost-capture"
 version = "0.1.0"
 dependencies = [
  "ashpd",
+ "gstreamer",
  "log",
  "pipewire",
  "rustix 1.1.7",

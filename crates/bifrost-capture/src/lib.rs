@@ -11,8 +11,13 @@
 //! O que sai daqui é uma [`FontePipeWire`]: o **fd** do remote do PipeWire que o portal
 //! abriu + o **id do nó**. Quem codifica usa isso direto (no GStreamer:
 //! `pipewiresrc fd=<fd> path=<nó>`, que negocia DMA-BUF com o VA-API sem copiar para a
-//! CPU), ou usa o receptor nativo deste crate ([`Receptor`]) para pegar os quadros como
-//! DMA-BUF (com o modificador) ou memória comum.
+//! CPU). O portal de tela devolve o nó; o de câmera só devolve o fd, e os nós de câmera
+//! visíveis por ele são listados pelo `pipewiredeviceprovider` do GStreamer.
+//!
+//! Com a feature opcional `pipewire-nativo` (desligada por padrão: ela usa o crate
+//! `pipewire`, que roda o `bindgen` no build e precisa de clang/libclang), há também o
+//! receptor nativo (`Receptor`) para pegar os quadros direto como DMA-BUF (com o
+//! modificador) ou memória comum.
 //!
 //! # Por que a captura não trava com a janela minimizada
 //!
@@ -31,13 +36,13 @@
 
 #[cfg(target_os = "linux")]
 mod portal;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "pipewire-nativo"))]
 mod receptor;
 mod v4l2;
 
 #[cfg(target_os = "linux")]
 pub use portal::{pedir_camera, pedir_tela, OpcoesTela, SessaoCamera, SessaoTela};
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "pipewire-nativo"))]
 pub use receptor::{OpcoesReceptor, Receptor};
 pub use v4l2::{cameras_v4l2, DispositivoV4l2};
 
@@ -77,7 +82,7 @@ impl FontePipeWire {
     }
 }
 
-/// Formato de pixel dos quadros do receptor nativo.
+/// Formato de pixel dos quadros do receptor nativo (feature `pipewire-nativo`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FormatoPixel {
     Bgrx,
@@ -132,7 +137,8 @@ pub enum DadosQuadro<'a> {
     },
 }
 
-/// Um quadro visto pelo [`Receptor`]. **Só vale durante o callback**: depois o buffer
+/// Um quadro visto pelo receptor nativo (`Receptor`, feature `pipewire-nativo`).
+/// **Só vale durante o callback**: depois o buffer
 /// volta para o compositor, que pode reescrever o DMA-BUF. Quem quer guardar precisa
 /// importar/copiar ali dentro (ex.: importar o DMA-BUF numa superfície VA ou textura).
 #[derive(Debug)]

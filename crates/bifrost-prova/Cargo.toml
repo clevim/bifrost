@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Implementações antigas direto no crate `pipewire` (precisam de clang/libclang no build).
+pipewire-nativo = ["bifrost-audio/pipewire-nativo", "bifrost-capture/pipewire-nativo"]
+
 [dependencies]
 bifrost-media.workspace = true
 bifrost-audio.workspace = true

@@ -5,6 +5,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Implementação antiga direto no pipewire-rs. Desligada por padrão: o pipewire-rs roda o
+# bindgen no build e precisa do clang/libclang do sistema.
+pipewire-nativo = ["dep:pipewire"]
+
 [dependencies]
 flume = "0.12"
 thiserror = "2"
@@ -14,4 +19,12 @@ log = "0.4"
 rustix = { version = "1", features = ["time"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-pipewire = "0.10"
+# Mesmas versões do bifrost-media (sem bindgen: as ligações já vêm geradas).
+gstreamer = "0.25"
+gstreamer-app = "0.25"
+serde_json = "1"
+pipewire = { version = "0.10", optional = true }
+
+[dev-dependencies]
+# O parser do pw-dump é testado em qualquer plataforma.
+serde_json = "1"

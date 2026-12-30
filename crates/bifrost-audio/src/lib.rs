@@ -1,9 +1,24 @@
 //! bifrost-audio: áudio do sistema, por programa e do microfone.
 //!
-//! No Linux usa o PipeWire direto (crate `pipewire`), sem GStreamer: a API daqui é só
-//! Rust puro e entrega [`BlocoAudio`]s de **10 ms, 48 kHz, estéreo, f32 intercalado**
-//! (480 quadros × 2 canais), cada um com o instante de captura no relógio monotônico
-//! (`CLOCK_MONOTONIC`, o mesmo do relógio de sistema do GStreamer), prontos para o Opus.
+//! A API daqui é só Rust puro e entrega [`BlocoAudio`]s de **10 ms, 48 kHz, estéreo, f32
+//! intercalado** (480 quadros × 2 canais), cada um com o instante de captura no relógio
+//! monotônico (`CLOCK_MONOTONIC`, o mesmo do relógio de sistema do GStreamer), prontos
+//! para o Opus.
+//!
+//! # Como o Linux é implementado (e por que não com o crate `pipewire`)
+//!
+//! O crate `pipewire` (pipewire-rs) gera as ligações com o C pelo `bindgen` **em todo
+//! build**, e o `bindgen` precisa carregar o libclang do sistema de quem compila; numa
+//! atualização parcial do LLVM (ex.: libclang novo procurando um `libLLVM.so` que ainda
+//! não chegou) o build quebra. Por isso o caminho padrão não usa esse crate:
+//!
+//! - o áudio chega por um `pipewiresrc` do GStreamer (o mesmo plugin que já captura a
+//!   tela; o `gstreamer-rs` traz as ligações prontas, sem `bindgen`);
+//! - o grafo (programas, portas, links) vem do `pw-dump -m`, e os links são feitos com
+//!   `pw-link`, ferramentas que vêm em todo PipeWire (pacote `pipewire`).
+//!
+//! A implementação antiga, direto no pipewire-rs, continua no código atrás da feature
+//! opcional `pipewire-nativo` (desligada por padrão; ela precisa de clang/libclang).
 //!
 //! # Como o áudio por programa é capturado (e por que não pelo monitor)
 //!
@@ -27,12 +42,13 @@
 //!
 //! O venmic cria um "null sink" separado porque quer expor um microfone virtual para
 //! outros programas (o Discord) gravarem; aqui o áudio só precisa chegar ao nosso
-//! processo, então o próprio stream de captura faz o papel do sink privado. Os links são
-//! criados com `object.linger = false`: se o Bifrost fechar (até num travamento), o
-//! PipeWire apaga os links sozinho, sem sobrar lixo no grafo.
+//! processo, então o próprio stream de captura faz o papel do sink privado. Qualquer link
+//! que chegue no nosso nó sem ter sido escolhido é apagado. Nada sobra no grafo quando o
+//! Bifrost fecha (até num travamento): os links terminam numa porta do nosso nó, e o
+//! PipeWire apaga o nó, e os links dele, quando a conexão do processo cai.
 //!
-//! Programas que abrem som depois do início são ligados na hora (o registro do PipeWire
-//! avisa cada nó e porta novos). Programas que fecham somem com seus links.
+//! Programas que abrem som depois do início são ligados na hora (o `pw-dump -m` avisa
+//! cada nó e porta novos). Programas que fecham somem com seus links.
 //!
 //! Limitação conhecida: quando nenhum programa escolhido está tocando, o nó não recebe
 //! ciclos e não saem blocos (silêncio = nada enviado). A pipeline de mídia trata isso
@@ -44,8 +60,17 @@
 mod fatiador;
 mod selecao;
 
-#[cfg(target_os = "linux")]
+// O parser do `pw-dump` também é compilado nos testes de qualquer plataforma.
+#[cfg(any(all(target_os = "linux", not(feature = "pipewire-nativo")), test))]
+mod grafo;
+#[cfg(all(target_os = "linux", not(feature = "pipewire-nativo")))]
 mod linux;
+#[cfg(all(target_os = "linux", feature = "pipewire-nativo"))]
+#[path = "nativo.rs"]
+mod linux;
+// Dependências do caminho padrão, sem uso quando a feature troca a implementação.
+#[cfg(all(target_os = "linux", feature = "pipewire-nativo"))]
+use {gstreamer as _, gstreamer_app as _, serde_json as _};
 
 pub use fatiador::Fatiador;
 pub use selecao::{deve_capturar, Filtro, Selecao};
