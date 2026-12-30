@@ -109,7 +109,8 @@ jobs:
             --plugin gstreamer \
             --output appimage
           mkdir -p dist
-          mv Bifrost*.AppImage dist/Bifrost-x86_64.AppImage
+          # O nome sai do Name= do .desktop ("Bifröst"), então pegar qualquer .AppImage gerado.
+          mv ./*.AppImage dist/Bifrost-x86_64.AppImage
       - uses: actions/upload-artifact@v4
         with:
           name: bifrost-linux
