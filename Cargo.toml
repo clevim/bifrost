@@ -6,14 +6,12 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-rust-version = "1.85"
 
 [workspace.dependencies]
 bifrost-core = { path = "crates/bifrost-core" }
 bifrost-media = { path = "crates/bifrost-media" }
 bifrost-capture = { path = "crates/bifrost-capture" }
 bifrost-audio = { path = "crates/bifrost-audio" }
-bifrost-fx = { path = "crates/bifrost-fx" }
 
 [profile.release]
 lto = "thin"
