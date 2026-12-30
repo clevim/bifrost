@@ -172,17 +172,45 @@ jobs:
           if-no-files-found: error
 
   release:
+    # Publica sozinho, sem tag manual:
+    # - push na main com versão nova no Cargo.toml: cria a tag v<versão> e o Release estável;
+    # - push na main sem mudar a versão: atualiza o pré-lançamento "dev" com o último build;
+    # - tag v* enviada à mão: publica (ou atualiza) o Release daquela tag.
+    # Tags criadas aqui pelo GITHUB_TOKEN não disparam outro workflow, então não há laço.
     name: Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     needs: [linux, arch, windows]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: dist/*
+      - name: Publicar
+        run: |
+          set -eu
+          ls -la dist
+          V=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml)
+          CURTO=${GITHUB_SHA::7}
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            TAG=${GITHUB_REF_NAME}
+            gh release view "$TAG" >/dev/null 2>&1 \
+              && gh release upload "$TAG" dist/* --clobber \
+              || gh release create "$TAG" dist/* --verify-tag --title "Bifrost $TAG" --generate-notes
+          elif ! gh release view "v$V" >/dev/null 2>&1; then
+            gh release create "v$V" dist/* --target "$GITHUB_SHA" --title "Bifrost v$V" --generate-notes --latest
+          else
+            gh release delete dev --yes --cleanup-tag >/dev/null 2>&1 || true
+            gh release create dev dist/* --target "$GITHUB_SHA" --prerelease --latest=false \
+              --title "Bifrost dev ($CURTO)" \
+              --notes "Build automático do último commit da main ($CURTO), depois da v$V. Para uma versão estável nova, suba o número em [workspace.package] no Cargo.toml."
+          fi
