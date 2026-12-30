@@ -1,0 +1,910 @@
+//! Sinalização: salas em memória, convites, WebSocket JSON e API do emissor.
+//!
+//! Rotas HTTP:
+//! - `GET /saude`: 200 sem dados internos.
+//! - `POST /api/salas` (login do Access): cria sala e devolve convites.
+//! - `POST /api/salas/{sala}/convites` (login, dono): gera mais convites.
+//! - `DELETE /api/salas/{sala}` (login, dono): encerra a sala (invalida os convites).
+//! - `GET /ws`: WebSocket com `DoCliente`/`DoServidor` (espectadores; bypass no Access).
+//! - `GET /emissor/ws`: o mesmo WebSocket, num caminho protegido pelo Access.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use bifrost_core::proto::{DoCliente, DoServidor, Papel, PeerId, Rota};
+use futures_util::{SinkExt, StreamExt};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::task::JoinHandle;
+
+use crate::access::{Identidade, VerificadorAccess, HEADER_JWT};
+use crate::config::ConfigSinal;
+use crate::convite::{agora_unix, ChaveConvite};
+use crate::limite::Balde;
+use crate::repasse::{ComandoRepasse, Repasse};
+use crate::rotas::{InfoEspectador, PlanejadorRotas};
+
+/// Tamanho máximo do nome de sala aceito.
+const SALA_MAX: usize = 64;
+/// Tamanho máximo do nome de exibição.
+const NOME_MAX: usize = 40;
+/// Intervalo mínimo entre dois `pedir_chave` do mesmo espectador.
+const PEDIR_CHAVE_MIN: Duration = Duration::from_millis(500);
+
+/// Um participante de uma sala.
+struct Membro {
+    nome: String,
+    papel: Papel,
+    saida: mpsc::Sender<DoServidor>,
+    fechar: Arc<Notify>,
+    rota: Option<Rota>,
+    upload_kbps: Option<u32>,
+    ajuda_transmitir: bool,
+    nativo: bool,
+}
+
+impl Membro {
+    /// Manda sem bloquear; fila cheia = cliente lento, a conexão é fechada.
+    fn enviar(&self, m: DoServidor) {
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.saida.try_send(m) {
+            self.fechar.notify_one();
+        }
+    }
+}
+
+struct Sala {
+    dono: String,
+    vazia_desde: Option<Instant>,
+    membros: HashMap<PeerId, Membro>,
+    /// Já avisamos o emissor para publicar no repasse.
+    avisou_repasse: bool,
+}
+
+impl Sala {
+    fn emissor(&self) -> Option<(&PeerId, &Membro)> {
+        self.membros.iter().find(|(_, m)| m.papel == Papel::Emissor)
+    }
+
+    fn filhos_diretos(&self) -> Vec<PeerId> {
+        let mut v: Vec<PeerId> = self
+            .membros
+            .iter()
+            .filter(|(_, m)| m.papel == Papel::Espectador && m.rota == Some(Rota::Direto))
+            .map(|(id, _)| *id)
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
+    fn alguem_no_repasse(&self) -> bool {
+        self.membros
+            .values()
+            .any(|m| m.papel == Papel::Espectador && (m.rota == Some(Rota::Repasse)))
+    }
+
+    /// Atualiza o emissor: filhos diretos e, se preciso, "publique no repasse".
+    fn avisar_emissor(&mut self) {
+        let filhos = self.filhos_diretos();
+        let repasse = self.alguem_no_repasse() && !self.avisou_repasse;
+        if let Some((_, e)) = self.emissor() {
+            e.enviar(DoServidor::Filhos { filhos });
+            if repasse {
+                // O protocolo não tem mensagem própria para isso; `Rota { Repasse }`
+                // para o emissor quer dizer "publique também no repasse".
+                e.enviar(DoServidor::Rota {
+                    rota: Rota::Repasse,
+                    reserva: None,
+                });
+                self.avisou_repasse = true;
+            }
+        }
+    }
+}
+
+/// Sala recém-criada.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SalaCriada {
+    pub sala: String,
+    pub convite_emissor: String,
+    pub convite_espectador: String,
+    /// Expiração dos convites (segundos Unix).
+    pub expira: u64,
+}
+
+/// Pedido de convite novo.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PedidoConvite {
+    pub papel: Papel,
+    /// Validade em segundos (limitada pelo servidor).
+    pub validade_s: Option<u64>,
+}
+
+/// Convite gerado.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConviteGerado {
+    pub convite: String,
+    pub expira: u64,
+}
+
+/// Corpo (vazio) de `POST /api/salas`. Exigir JSON obriga o navegador a fazer
+/// preflight em pedidos de outra origem (proteção contra CSRF com o cookie do Access).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PedidoSala {}
+
+/// Erros da API e da entrada na sala.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Recusa {
+    #[error("sala inválida")]
+    SalaInvalida,
+    #[error("convite inválido")]
+    Convite,
+    #[error("login necessário")]
+    Login,
+    #[error("sala encerrada")]
+    SalaNaoExiste,
+    #[error("sala cheia")]
+    SalaCheia,
+    #[error("a sala já tem emissor")]
+    JaTemEmissor,
+    #[error("servidor cheio")]
+    Cheio,
+    #[error("só o dono da sala pode fazer isso")]
+    NaoEhDono,
+}
+
+impl Recusa {
+    fn status(&self) -> StatusCode {
+        match self {
+            Recusa::SalaInvalida | Recusa::Convite => StatusCode::BAD_REQUEST,
+            Recusa::Login => StatusCode::UNAUTHORIZED,
+            Recusa::NaoEhDono => StatusCode::FORBIDDEN,
+            Recusa::SalaNaoExiste => StatusCode::NOT_FOUND,
+            Recusa::SalaCheia | Recusa::JaTemEmissor => StatusCode::CONFLICT,
+            Recusa::Cheio => StatusCode::SERVICE_UNAVAILABLE,
+        }
+    }
+}
+
+impl IntoResponse for Recusa {
+    fn into_response(self) -> Response {
+        let corpo = serde_json::json!({ "erro": self.to_string() });
+        (self.status(), Json(corpo)).into_response()
+    }
+}
+
+/// Dados do pedido de entrada (vindos de `DoCliente::Entrar`).
+struct PedidoEntrada {
+    sala: String,
+    convite: String,
+    papel: Papel,
+    nome: String,
+    upload_kbps: Option<u32>,
+    ajuda_transmitir: bool,
+    nativo: bool,
+}
+
+/// Estado do servidor de sinalização.
+pub struct Estado {
+    cfg: ConfigSinal,
+    chave: ChaveConvite,
+    verificador: Arc<dyn VerificadorAccess>,
+    planejador: Arc<dyn PlanejadorRotas>,
+    repasse: Option<Repasse>,
+    salas: Mutex<HashMap<String, Sala>>,
+    proximo_peer: AtomicU32,
+    conexoes: AtomicUsize,
+}
+
+impl Estado {
+    pub fn novo(
+        cfg: ConfigSinal,
+        chave: ChaveConvite,
+        verificador: Arc<dyn VerificadorAccess>,
+        planejador: Arc<dyn PlanejadorRotas>,
+        repasse: Option<Repasse>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            cfg,
+            chave,
+            verificador,
+            planejador,
+            repasse,
+            salas: Mutex::new(HashMap::new()),
+            proximo_peer: AtomicU32::new(1),
+            conexoes: AtomicUsize::new(0),
+        })
+    }
+
+    fn salas(&self) -> MutexGuard<'_, HashMap<String, Sala>> {
+        // Nenhum código segura o lock entrando em pânico de propósito; se acontecer,
+        // o mapa ainda é consistente o bastante para seguir.
+        self.salas.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// O roteador HTTP completo.
+    pub fn rotas(self: &Arc<Self>) -> Router {
+        let api = Router::new()
+            .route("/api/salas", post(api_criar_sala))
+            .route("/api/salas/{sala}/convites", post(api_convite))
+            .route("/api/salas/{sala}", delete(api_apagar_sala))
+            .layer(DefaultBodyLimit::max(4096));
+        Router::new()
+            .route("/saude", get(saude))
+            .route("/ws", get(ws))
+            // Mesmo WebSocket num caminho que o Access protege (o do `/ws` fica em
+            // bypass para espectadores); é por aqui que o emissor chega com o JWT.
+            .route("/emissor/ws", get(ws))
+            .merge(api)
+            .with_state(self.clone())
+    }
+
+    /// Sobe a limpeza periódica de salas vazias.
+    pub fn iniciar_limpeza(self: &Arc<Self>) -> JoinHandle<()> {
+        let estado = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut t = tokio::time::interval(Duration::from_secs(30));
+            loop {
+                t.tick().await;
+                let Some(e) = estado.upgrade() else { break };
+                e.limpar();
+            }
+        })
+    }
+
+    /// Apaga salas vazias há mais de `sala_vazia`.
+    pub fn limpar(&self) {
+        let prazo = self.cfg.limites.sala_vazia;
+        self.salas().retain(|id, s| {
+            let fica = s.vazia_desde.is_none_or(|t| t.elapsed() < prazo);
+            if !fica {
+                tracing::info!(sala = %id, "sala vazia apagada");
+            }
+            fica
+        });
+    }
+
+    /// Quantas salas existem (diagnóstico e testes).
+    pub fn numero_de_salas(&self) -> usize {
+        self.salas().len()
+    }
+
+    async fn identidade(&self, headers: &HeaderMap) -> Result<Option<Identidade>, StatusCode> {
+        let jwt = match headers.get(HEADER_JWT) {
+            None => None,
+            Some(v) => Some(v.to_str().map_err(|_| StatusCode::UNAUTHORIZED)?),
+        };
+        self.verificador.verificar(jwt).await.map_err(|e| {
+            tracing::warn!(%e, "login do Access recusado");
+            StatusCode::UNAUTHORIZED
+        })
+    }
+
+    fn validade(&self, pedida: Option<u64>) -> u64 {
+        let max = self.cfg.limites.validade_max_convite.as_secs();
+        let v = pedida.unwrap_or(self.cfg.validade_convite.as_secs());
+        agora_unix().saturating_add(v.clamp(60, max.max(60)))
+    }
+
+    /// Cria uma sala para `dono` e devolve os convites.
+    pub fn criar_sala(&self, dono: &Identidade) -> Result<SalaCriada, Recusa> {
+        let mut id = [0u8; 16];
+        rand::rng().fill_bytes(&mut id);
+        let sala = URL_SAFE_NO_PAD.encode(id);
+        {
+            let mut salas = self.salas();
+            if salas.len() >= self.cfg.limites.max_salas {
+                return Err(Recusa::Cheio);
+            }
+            salas.insert(
+                sala.clone(),
+                Sala {
+                    dono: dono.sujeito.clone(),
+                    vazia_desde: Some(Instant::now()),
+                    membros: HashMap::new(),
+                    avisou_repasse: false,
+                },
+            );
+        }
+        let expira = self.validade(None);
+        tracing::info!(%sala, "sala criada");
+        Ok(SalaCriada {
+            convite_emissor: self.chave.gerar(&sala, Papel::Emissor, expira),
+            convite_espectador: self.chave.gerar(&sala, Papel::Espectador, expira),
+            sala,
+            expira,
+        })
+    }
+
+    /// Gera um convite novo para uma sala existente (só o dono).
+    pub fn gerar_convite(
+        &self,
+        dono: &Identidade,
+        sala: &str,
+        pedido: &PedidoConvite,
+    ) -> Result<ConviteGerado, Recusa> {
+        {
+            let salas = self.salas();
+            let s = salas.get(sala).ok_or(Recusa::SalaNaoExiste)?;
+            if s.dono != dono.sujeito {
+                return Err(Recusa::NaoEhDono);
+            }
+        }
+        let expira = self.validade(pedido.validade_s);
+        Ok(ConviteGerado {
+            convite: self.chave.gerar(sala, pedido.papel, expira),
+            expira,
+        })
+    }
+
+    /// Encerra a sala: derruba os participantes e invalida os convites.
+    pub fn apagar_sala(&self, dono: &Identidade, sala: &str) -> Result<(), Recusa> {
+        let removida = {
+            let mut salas = self.salas();
+            let s = salas.get(sala).ok_or(Recusa::SalaNaoExiste)?;
+            if s.dono != dono.sujeito {
+                return Err(Recusa::NaoEhDono);
+            }
+            salas.remove(sala)
+        };
+        if let Some(s) = removida {
+            for (id, m) in s.membros {
+                m.fechar.notify_one();
+                if let Some(r) = &self.repasse {
+                    r.enviar(ComandoRepasse::Remover { peer: id });
+                }
+            }
+        }
+        tracing::info!(%sala, "sala encerrada pelo dono");
+        Ok(())
+    }
+
+    fn entrar(
+        &self,
+        p: PedidoEntrada,
+        identidade: Option<&Identidade>,
+        saida: mpsc::Sender<DoServidor>,
+        fechar: Arc<Notify>,
+    ) -> Result<PeerId, Recusa> {
+        if p.sala.is_empty()
+            || p.sala.len() > SALA_MAX
+            || !p
+                .sala
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(Recusa::SalaInvalida);
+        }
+        if let Err(e) = self
+            .chave
+            .verificar(&p.convite, &p.sala, p.papel, agora_unix())
+        {
+            // O motivo exato só vai para o log.
+            tracing::info!(%e, "convite recusado");
+            return Err(Recusa::Convite);
+        }
+        if p.papel == Papel::Emissor && identidade.is_none() {
+            return Err(Recusa::Login);
+        }
+
+        let nome: String = p
+            .nome
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(NOME_MAX)
+            .collect::<String>()
+            .trim()
+            .to_string();
+        let nome = if nome.is_empty() {
+            "sem nome".into()
+        } else {
+            nome
+        };
+
+        let mut salas = self.salas();
+        let s = salas.get_mut(&p.sala).ok_or(Recusa::SalaNaoExiste)?;
+        if s.membros.len() >= self.cfg.limites.max_participantes_por_sala {
+            return Err(Recusa::SalaCheia);
+        }
+        if p.papel == Papel::Emissor {
+            if s.emissor().is_some() {
+                return Err(Recusa::JaTemEmissor);
+            }
+            // Convite de emissor + login + ser o dono.
+            if !self.verificador.eh_dev() && identidade.map(|i| &i.sujeito) != Some(&s.dono) {
+                return Err(Recusa::NaoEhDono);
+            }
+        }
+
+        let id = self.proximo_peer.fetch_add(1, Ordering::Relaxed);
+        let plano = (p.papel == Papel::Espectador).then(|| {
+            let outros: Vec<InfoEspectador> = s
+                .membros
+                .iter()
+                .filter(|(_, m)| m.papel == Papel::Espectador)
+                .map(|(i, m)| InfoEspectador {
+                    id: *i,
+                    rota: m.rota,
+                    upload_kbps: m.upload_kbps,
+                    ajuda_transmitir: m.ajuda_transmitir,
+                    nativo: m.nativo,
+                })
+                .collect();
+            let novo = InfoEspectador {
+                id,
+                rota: None,
+                upload_kbps: p.upload_kbps,
+                ajuda_transmitir: p.ajuda_transmitir,
+                nativo: p.nativo,
+            };
+            self.planejador.planejar(&outros, &novo)
+        });
+
+        let membro = Membro {
+            nome: nome.clone(),
+            papel: p.papel,
+            saida,
+            fechar,
+            rota: plano.map(|x| x.rota),
+            upload_kbps: p.upload_kbps,
+            ajuda_transmitir: p.ajuda_transmitir,
+            nativo: p.nativo,
+        };
+
+        // Para quem entrou: boas-vindas e quem já está.
+        membro.enviar(DoServidor::Bemvindo {
+            voce: id,
+            stun: self.cfg.stun.clone(),
+        });
+        for (outro, m) in &s.membros {
+            membro.enviar(DoServidor::Entrou {
+                quem: *outro,
+                nome: m.nome.clone(),
+                papel: m.papel,
+            });
+            m.enviar(DoServidor::Entrou {
+                quem: id,
+                nome: nome.clone(),
+                papel: p.papel,
+            });
+        }
+        if let Some(pl) = plano {
+            membro.enviar(DoServidor::Rota {
+                rota: pl.rota,
+                reserva: pl.reserva,
+            });
+        }
+        s.membros.insert(id, membro);
+        s.vazia_desde = None;
+        s.avisar_emissor();
+        tracing::info!(sala = %p.sala, peer = id, papel = ?p.papel, rota = ?plano.map(|x| x.rota), "entrou");
+        Ok(id)
+    }
+
+    fn sair(&self, sala: &str, id: PeerId) {
+        {
+            let mut salas = self.salas();
+            if let Some(s) = salas.get_mut(sala) {
+                if let Some(m) = s.membros.remove(&id) {
+                    for outro in s.membros.values() {
+                        outro.enviar(DoServidor::Saiu { quem: id });
+                    }
+                    if m.papel == Papel::Emissor {
+                        s.avisou_repasse = false;
+                    } else if m.rota == Some(Rota::Direto) {
+                        s.avisar_emissor();
+                    }
+                    if s.membros.is_empty() {
+                        s.vazia_desde = Some(Instant::now());
+                    }
+                }
+            }
+        }
+        if let Some(r) = &self.repasse {
+            r.enviar(ComandoRepasse::Remover { peer: id });
+        }
+        tracing::info!(%sala, peer = id, "saiu");
+    }
+
+    /// Entrega `msg` a `para`, só se estiver na mesma sala.
+    fn encaminhar(&self, sala: &str, de: PeerId, para: PeerId, msg: DoServidor) {
+        if de == para {
+            return;
+        }
+        let salas = self.salas();
+        match salas.get(sala).and_then(|s| s.membros.get(&para)) {
+            Some(m) => m.enviar(msg),
+            None => tracing::debug!(de, para, "destino fora da sala; ignorado"),
+        }
+    }
+
+    fn pedir_chave(&self, sala: &str, de: PeerId) {
+        let salas = self.salas();
+        if let Some((_, e)) = salas.get(sala).and_then(|s| s.emissor()) {
+            e.enviar(DoServidor::PedirChave { de });
+        }
+    }
+}
+
+async fn saude() -> &'static str {
+    "ok"
+}
+
+async fn exigir_login(estado: &Estado, headers: &HeaderMap) -> Result<Identidade, Response> {
+    match estado.identidade(headers).await {
+        Ok(Some(i)) => Ok(i),
+        Ok(None) | Err(_) => Err(Recusa::Login.into_response()),
+    }
+}
+
+async fn api_criar_sala(
+    State(estado): State<Arc<Estado>>,
+    headers: HeaderMap,
+    Json(_): Json<PedidoSala>,
+) -> Response {
+    let dono = match exigir_login(&estado, &headers).await {
+        Ok(i) => i,
+        Err(r) => return r,
+    };
+    match estado.criar_sala(&dono) {
+        Ok(s) => (StatusCode::CREATED, Json(s)).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn api_convite(
+    State(estado): State<Arc<Estado>>,
+    Path(sala): Path<String>,
+    headers: HeaderMap,
+    Json(pedido): Json<PedidoConvite>,
+) -> Response {
+    let dono = match exigir_login(&estado, &headers).await {
+        Ok(i) => i,
+        Err(r) => return r,
+    };
+    match estado.gerar_convite(&dono, &sala, &pedido) {
+        Ok(c) => (StatusCode::CREATED, Json(c)).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn api_apagar_sala(
+    State(estado): State<Arc<Estado>>,
+    Path(sala): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let dono = match exigir_login(&estado, &headers).await {
+        Ok(i) => i,
+        Err(r) => return r,
+    };
+    match estado.apagar_sala(&dono, &sala) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// Devolve a vaga de conexão ao cair.
+struct VagaConexao(Arc<Estado>);
+
+impl Drop for VagaConexao {
+    fn drop(&mut self) {
+        self.0.conexoes.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+async fn ws(
+    State(estado): State<Arc<Estado>>,
+    headers: HeaderMap,
+    up: WebSocketUpgrade,
+) -> Response {
+    if let Some(origem) = headers.get(header::ORIGIN) {
+        let ok = estado.cfg.origens.is_empty()
+            || origem
+                .to_str()
+                .is_ok_and(|o| estado.cfg.origens.iter().any(|x| x == o));
+        if !ok {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
+    let identidade = match estado.identidade(&headers).await {
+        Ok(i) => i,
+        Err(s) => return s.into_response(),
+    };
+    let max = estado.cfg.limites.max_conexoes;
+    if estado.conexoes.fetch_add(1, Ordering::Relaxed) >= max {
+        estado.conexoes.fetch_sub(1, Ordering::Relaxed);
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let vaga = VagaConexao(estado.clone());
+    let tam = estado.cfg.limites.max_mensagem;
+    up.max_message_size(tam)
+        .max_frame_size(tam)
+        .on_upgrade(move |socket| async move {
+            let _vaga = vaga;
+            conexao(estado, socket, identidade).await;
+        })
+}
+
+/// Fim de uma conexão: código e motivo do Close.
+type Fim = (u16, &'static str);
+
+struct Sessao {
+    estado: Arc<Estado>,
+    identidade: Option<Identidade>,
+    saida: mpsc::Sender<DoServidor>,
+    fechar: Arc<Notify>,
+    /// `(sala, id, papel)` depois de entrar.
+    dentro: Option<(String, PeerId, Papel)>,
+    balde: Balde,
+    ultimo_pedir_chave: Option<Instant>,
+}
+
+async fn conexao(estado: Arc<Estado>, socket: WebSocket, identidade: Option<Identidade>) {
+    let lim = estado.cfg.limites.clone();
+    let (mut tx_ws, mut rx_ws) = socket.split();
+    let (saida, mut fila) = mpsc::channel::<DoServidor>(lim.fila_saida);
+    let (fim_tx, mut fim_rx) = oneshot::channel::<Fim>();
+
+    let mut escritor = tokio::spawn(async move {
+        let mut ping = tokio::time::interval(lim.ping);
+        ping.tick().await;
+        // A fila fecha quando todos os remetentes somem; mesmo assim esperamos o
+        // fim da leitura para mandar o Close com o código certo.
+        let mut fila_aberta = true;
+        loop {
+            tokio::select! {
+                m = fila.recv(), if fila_aberta => {
+                    let Some(m) = m else {
+                        fila_aberta = false;
+                        continue;
+                    };
+                    let Ok(t) = serde_json::to_string(&m) else { continue };
+                    if tx_ws.send(Message::Text(t.into())).await.is_err() {
+                        break;
+                    }
+                }
+                _ = ping.tick() => {
+                    if tx_ws.send(Message::Ping(Default::default())).await.is_err() {
+                        break;
+                    }
+                }
+                r = &mut fim_rx => {
+                    // Manda o que ficou na fila (ex.: `recusado`) antes do Close.
+                    while let Ok(m) = fila.try_recv() {
+                        if let Ok(t) = serde_json::to_string(&m) {
+                            let _ = tx_ws.send(Message::Text(t.into())).await;
+                        }
+                    }
+                    let (code, motivo) = r.unwrap_or((1000, ""));
+                    let _ = tx_ws
+                        .send(Message::Close(Some(CloseFrame { code, reason: motivo.into() })))
+                        .await;
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut sessao = Sessao {
+        balde: Balde::novo(
+            estado.cfg.limites.rajada,
+            estado.cfg.limites.mensagens_por_s,
+            Instant::now(),
+        ),
+        estado,
+        identidade,
+        saida,
+        fechar: Arc::new(Notify::new()),
+        dentro: None,
+        ultimo_pedir_chave: None,
+    };
+    let fim = sessao.ler(&mut rx_ws).await;
+    if fim.0 != 1000 {
+        tracing::info!(codigo = fim.0, motivo = fim.1, "conexão encerrada");
+    }
+    if let Some((sala, id, _)) = sessao.dentro.take() {
+        sessao.estado.sair(&sala, id);
+    }
+    drop(sessao);
+    let _ = fim_tx.send(fim);
+    // Fechamento educado: depois do nosso Close, lê (e descarta) até o Close do
+    // cliente ou 1 s. Fechar o TCP com dados ainda chegando gera RST, e o cliente
+    // pode perder o nosso Close (e o motivo).
+    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        while let Some(Ok(m)) = rx_ws.next().await {
+            if matches!(m, Message::Close(_)) {
+                break;
+            }
+        }
+    })
+    .await;
+    if tokio::time::timeout(Duration::from_secs(2), &mut escritor)
+        .await
+        .is_err()
+    {
+        escritor.abort();
+    }
+}
+
+impl Sessao {
+    fn enviar(&self, m: DoServidor) {
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.saida.try_send(m) {
+            self.fechar.notify_one();
+        }
+    }
+
+    async fn ler(&mut self, rx: &mut futures_util::stream::SplitStream<WebSocket>) -> Fim {
+        loop {
+            let lim = &self.estado.cfg.limites;
+            let prazo = if self.dentro.is_none() {
+                lim.prazo_entrar
+            } else {
+                lim.ocioso
+            };
+            let fechar = self.fechar.clone();
+            let lido = tokio::select! {
+                m = tokio::time::timeout(prazo, rx.next()) => m,
+                _ = fechar.notified() => return (1008, "fila cheia ou sala encerrada"),
+            };
+            let msg = match lido {
+                Err(_) => return (1001, "tempo esgotado"),
+                Ok(None) => return (1000, ""),
+                // Erro de protocolo, inclusive mensagem acima do limite de tamanho.
+                Ok(Some(Err(_))) => return (1009, "erro no websocket"),
+                Ok(Some(Ok(m))) => m,
+            };
+            if !self.balde.gastar(Instant::now()) {
+                return (1008, "mensagens demais");
+            }
+            match msg {
+                Message::Text(t) => {
+                    // JSON inválido derruba só esta conexão.
+                    let m: DoCliente = match serde_json::from_str(t.as_str()) {
+                        Ok(m) => m,
+                        Err(_) => return (1007, "json inválido"),
+                    };
+                    if let Some(fim) = self.tratar(m) {
+                        return fim;
+                    }
+                }
+                Message::Binary(_) => return (1003, "só texto"),
+                // O axum responde os pings sozinho; pongs só renovam o prazo.
+                Message::Ping(_) | Message::Pong(_) => {}
+                Message::Close(_) => return (1000, ""),
+            }
+        }
+    }
+
+    fn tratar(&mut self, m: DoCliente) -> Option<Fim> {
+        let Some((sala, eu, papel)) = self.dentro.clone() else {
+            return match m {
+                DoCliente::Entrar {
+                    sala,
+                    convite,
+                    papel,
+                    nome,
+                    upload_kbps,
+                    ajuda_transmitir,
+                    nativo,
+                } => {
+                    let p = PedidoEntrada {
+                        sala: sala.clone(),
+                        convite,
+                        papel,
+                        nome,
+                        upload_kbps,
+                        ajuda_transmitir,
+                        nativo,
+                    };
+                    match self.estado.entrar(
+                        p,
+                        self.identidade.as_ref(),
+                        self.saida.clone(),
+                        self.fechar.clone(),
+                    ) {
+                        Ok(id) => {
+                            self.dentro = Some((sala, id, papel));
+                            None
+                        }
+                        Err(r) => {
+                            self.enviar(DoServidor::Recusado {
+                                motivo: r.to_string(),
+                            });
+                            Some((1008, "recusado"))
+                        }
+                    }
+                }
+                DoCliente::Ping => {
+                    self.enviar(DoServidor::Pong);
+                    None
+                }
+                _ => Some((1008, "entre na sala primeiro")),
+            };
+        };
+
+        match m {
+            DoCliente::Entrar { .. } => {
+                tracing::debug!(peer = eu, "entrar repetido ignorado");
+            }
+            DoCliente::Ping => self.enviar(DoServidor::Pong),
+            DoCliente::Sair => return Some((1000, "tchau")),
+            DoCliente::Sdp { para: Some(p), sdp } => {
+                self.estado
+                    .encaminhar(&sala, eu, p, DoServidor::Sdp { de: Some(eu), sdp });
+            }
+            DoCliente::Candidato {
+                para: Some(p),
+                candidato,
+            } => {
+                self.estado.encaminhar(
+                    &sala,
+                    eu,
+                    p,
+                    DoServidor::Candidato {
+                        de: Some(eu),
+                        candidato,
+                    },
+                );
+            }
+            DoCliente::Sdp { para: None, sdp } => {
+                let enviado = self.estado.repasse.as_ref().is_some_and(|r| {
+                    r.enviar(ComandoRepasse::Oferta {
+                        sala,
+                        peer: eu,
+                        papel,
+                        sdp,
+                        saida: self.saida.clone(),
+                    })
+                });
+                if !enviado {
+                    self.enviar(DoServidor::Recusado {
+                        motivo: "repasse indisponível".into(),
+                    });
+                }
+            }
+            DoCliente::Candidato {
+                para: None,
+                candidato,
+            } => {
+                if let Some(r) = &self.estado.repasse {
+                    r.enviar(ComandoRepasse::Candidato {
+                        peer: eu,
+                        candidato,
+                    });
+                }
+            }
+            DoCliente::PedirChave => {
+                let agora = Instant::now();
+                let pode = papel == Papel::Espectador
+                    && self
+                        .ultimo_pedir_chave
+                        .is_none_or(|t| agora.saturating_duration_since(t) >= PEDIR_CHAVE_MIN);
+                if pode {
+                    self.ultimo_pedir_chave = Some(agora);
+                    self.estado.pedir_chave(&sala, eu);
+                }
+            }
+            DoCliente::Estatistica {
+                perda_pct,
+                rtt_ms,
+                recebido_kbps,
+            } => {
+                // Guardado só no log por enquanto; a árvore vai usar isso.
+                if perda_pct.is_finite() {
+                    tracing::debug!(peer = eu, perda_pct, rtt_ms, recebido_kbps, "estatística");
+                }
+            }
+        }
+        None
+    }
+}

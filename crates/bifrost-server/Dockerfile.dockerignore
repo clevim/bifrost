@@ -1,0 +1,6 @@
+# Usado pelo BuildKit quando o build aponta para crates/bifrost-server/Dockerfile.
+target
+**/target
+.git
+*.log
+**/.env

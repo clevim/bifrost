@@ -1,0 +1,151 @@
+# bifrost-server
+
+Servidor leve do Bifrost v2, para rodar no homelab atrás do Cloudflare Tunnel +
+Cloudflare Access:
+
+- **Sinalização** (axum + tokio): salas em memória, convites assinados (HMAC-SHA256),
+  login pelo Cloudflare Access, WebSocket JSON com `bifrost_core::proto`.
+- **Repasse (SFU)** com [str0m](https://github.com/algesten/str0m): um socket UDP,
+  recebe a mídia do emissor e repassa os quadros (sem decodificar) para os
+  espectadores da mesma sala. Sem TURN e sem porta aberta: descobre o endereço
+  público por STUN e anuncia candidato host + srflx para furar o NAT junto com o
+  espectador.
+
+## Rotas
+
+| Rota | Login (Access) | O que faz |
+| --- | --- | --- |
+| `GET /saude` | não | `200 ok`, sem dados internos |
+| `POST /api/salas` (corpo `{}`) | sim | cria sala; devolve `sala`, `convite_emissor`, `convite_espectador`, `expira` |
+| `POST /api/salas/{sala}/convites` (`{"papel":"espectador","validade_s":3600}`) | sim, dono | convite novo |
+| `DELETE /api/salas/{sala}` | sim, dono | encerra a sala, derruba todos e invalida os convites |
+| `GET /ws` | opcional | WebSocket de sinalização (espectadores entram só com convite) |
+| `GET /emissor/ws` | sim | o mesmo WebSocket, num caminho protegido pelo Access |
+
+O emissor precisa de **convite de emissor + login do Access + ser o dono da sala**.
+Espectador precisa só do convite de espectador. As rotas `/api` exigem
+`Content-Type: application/json` (força preflight de CORS: protege contra CSRF com
+o cookie do Access).
+
+### Cloudflare Access
+
+- Aplicação do Access no hostname do Bifrost v2, com política "Allow" só para você,
+  cobrindo `/api/*` e `/emissor/*`.
+- Política "Bypass" para `/ws`, `/saude` e a página `web/` (quem assiste não tem
+  conta no Access; entra só com o convite).
+- O app nativo (emissor) passa pelo Access com um *service token*
+  (`CF-Access-Client-Id` / `CF-Access-Client-Secret`) ou com o token do
+  `cloudflared access login`. O Access entrega à origem o header
+  `Cf-Access-Jwt-Assertion`, que o servidor confere (RS256, `aud`, `iss`, `exp`)
+  contra `https://<time>.cloudflareaccess.com/cdn-cgi/access/certs`.
+- Se o servidor receber o header e ele for inválido, recusa (401) mesmo em `/ws`.
+
+## Protocolo do repasse
+
+Quem usa o repasse sempre **oferece**: manda `{"t":"sdp","para":null,"sdp":...}`.
+O emissor oferece m-lines `sendonly` (vídeo + áudio); o espectador, m-lines
+`recvonly`. O repasse responde com `{"t":"sdp","de":null,"sdp":...}` já com os
+candidatos host e srflx. Candidatos trickle do cliente vão em
+`{"t":"candidato","para":null,...}`; se o endereço público do repasse mudar, ele
+manda `{"t":"candidato","de":null,...}`.
+
+O servidor avisa o emissor que há espectador pelo repasse com
+`{"t":"rota","rota":{"repasse"...},"reserva":null}` (o protocolo ainda não tem uma
+mensagem própria para "publique no repasse").
+
+O repasse só manda vídeo a um espectador novo a partir de um quadro-chave, e pede
+PLI ao emissor quando um espectador conecta ou pede (no máximo um a cada 500 ms).
+
+## Variáveis de ambiente
+
+| Variável | Padrão | Uso |
+| --- | --- | --- |
+| `BIFROST_CHAVE` | — (obrigatória fora do dev) | chave dos convites, 32+ bytes em base64 ou hex. Gere com `openssl rand -base64 32` |
+| `BIFROST_ACCESS_TIME` | — (obrigatória fora do dev) | nome do time: `<time>.cloudflareaccess.com` |
+| `BIFROST_ACCESS_AUD` | — (obrigatória fora do dev) | "Application Audience (AUD) Tag" da aplicação do Access |
+| `BIFROST_ESCUTA` | `127.0.0.1:8090` | endereço HTTP/WebSocket (o cloudflared encaminha para cá) |
+| `BIFROST_STUN` | `stun:stun.cloudflare.com:3478` | STUN passado aos clientes (lista com vírgula; TURN é recusado). O primeiro também é usado pelo repasse |
+| `BIFROST_ORIGENS` | vazio (qualquer) | origens aceitas no WebSocket (header `Origin`), ex.: `https://bifrost.exemplo.com` |
+| `BIFROST_VALIDADE_CONVITE_S` | `43200` | validade dos convites criados com a sala (máx. 7 dias) |
+| `BIFROST_MAX_SALAS` | `32` | salas ao mesmo tempo |
+| `BIFROST_MAX_PARTICIPANTES` | `64` | participantes por sala |
+| `BIFROST_MAX_CONEXOES` | `512` | conexões WebSocket ao mesmo tempo |
+| `BIFROST_REPASSE` | `1` | `0` desliga o repasse |
+| `BIFROST_REPASSE_UDP` | `0.0.0.0:40000` | socket UDP do repasse |
+| `BIFROST_REPASSE_IP` | detecta | IP anunciado no candidato host (IP do homelab na LAN) |
+| `BIFROST_REPASSE_MAX` / `BIFROST_REPASSE_MAX_SALA` | `256` / `64` | participantes no repasse (total / por sala) |
+| `RUST_LOG` | `bifrost_server=info,str0m=warn` | nível de log |
+
+Limites fixos: mensagem WebSocket de até 64 KiB; 50 mensagens/s por conexão (rajada
+de 100); ping do servidor a cada 25 s e queda após 60 s sem nada do cliente (a
+Cloudflare corta WebSocket ocioso em ~100 s); 10 s para mandar o `entrar`; sala
+vazia some depois de 10 min. JSON inválido fecha só aquela conexão (código 1007).
+
+## Modo dev
+
+```sh
+cargo run -p bifrost-server -- --dev
+```
+
+Em `--dev` o servidor **não valida o login do Access** (todo mundo vira dono) e gera
+uma chave de convite aleatória se `BIFROST_CHAVE` faltar. Por isso ele se recusa a
+escutar fora de `127.0.0.1`/`::1` e avisa no log. Para testar:
+
+```sh
+curl -s -X POST -H 'content-type: application/json' -d '{}' http://127.0.0.1:8090/api/salas
+# conecte em ws://127.0.0.1:8090/ws e mande:
+# {"t":"entrar","sala":"...","convite":"...","papel":"espectador","nome":"eu","upload_kbps":null,"ajuda_transmitir":false,"nativo":true}
+```
+
+Testes: `cargo test -p bifrost-server` (tudo em 127.0.0.1, STUN falso local, sem rede).
+O teste `tests/repasse.rs` é a prova 4 (repasse de um emissor para dois espectadores)
+e imprime a latência média com `-- --nocapture`.
+
+## Container no ZimaOS
+
+O `Dockerfile` deste diretório é multi-stage (compila com `rust:1-bookworm`, roda em
+`distroless/cc` como usuário não-root, sem shell). O contexto é a raiz do workspace:
+
+```sh
+docker build -f crates/bifrost-server/Dockerfile -t bifrost-server:v2 .
+```
+
+`compose.yaml` sugerido (o Bifrost atual continua no ar; use outra porta e outro
+hostname no túnel):
+
+```yaml
+services:
+  bifrost-v2:
+    image: bifrost-server:v2
+    container_name: bifrost-v2
+    restart: unless-stopped
+    # Rede do host: o mapeamento NAT que o STUN descobre é o do socket de verdade
+    # (com a rede bridge do Docker o NAT extra pode trocar a porta e quebrar o furo).
+    network_mode: host
+    read_only: true
+    user: "65532:65532"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    mem_limit: 256m
+    environment:
+      BIFROST_ESCUTA: "127.0.0.1:8091"
+      BIFROST_CHAVE: "${BIFROST_CHAVE}"          # num .env com permissão 600, fora do git
+      BIFROST_ACCESS_TIME: "meutime"
+      BIFROST_ACCESS_AUD: "${BIFROST_ACCESS_AUD}"
+      BIFROST_ORIGENS: "https://bifrost2.exemplo.com"
+      BIFROST_REPASSE_UDP: "0.0.0.0:40000"
+      BIFROST_REPASSE_IP: "192.168.0.10"         # IP do homelab na LAN
+```
+
+No túnel do cloudflared, aponte o hostname novo para `http://127.0.0.1:8091`. Nenhuma
+porta é aberta no roteador. Para a verificação de saúde, use o próprio cloudflared ou
+um `curl` de fora do container em `/saude` (a imagem distroless não tem shell).
+
+## Limitações conhecidas
+
+- Atrás de CGNAT simétrico o furo de NAT do repasse pode falhar; aí o espectador
+  precisa da rota `reserva` (WebSocket + WebCodecs pelo túnel), que não está aqui.
+- Rotas: regra provisória (4 diretos, o resto pelo repasse) atrás de
+  `rotas::PlanejadorRotas`, até a árvore de `bifrost_core::arvore` ficar pronta.
+- Salas e convites vivem só na memória: reiniciar derruba as salas.
