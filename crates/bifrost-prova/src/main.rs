@@ -1,7 +1,7 @@
 //! `bifrost-prova`: provas de risco da etapa 0.
 //!
 //! ```text
-//! bifrost-prova linux-navegador [--teste] [--programa NOME]... [--excluir NOME]...
+//! bifrost-prova linux-navegador [--teste | --teste-video] [--programa NOME]... [--excluir NOME]...
 //!               [--sem-discord] [--microfone] [--camera] [--codificador FABRICA]
 //!               [--bitrate KBPS] [--porta N] [--udp IP] [--sem-bwe] [--sem-dmabuf]
 //!               [--duracao SEG]
@@ -23,6 +23,7 @@ uso:
 
 opções de linux-navegador:
   --teste               fontes de teste (sem portal nem PipeWire)
+  --teste-video         vídeo de teste (sem portal) + áudio real dos programas (PipeWire)
   --programa NOME       capturar só este programa (pode repetir; casa por nome/binário)
   --excluir NOME        com áudio de tudo: deixar este de fora (pode repetir)
   --sem-discord         com áudio de tudo: deixar o Discord de fora
@@ -48,6 +49,7 @@ fn linux_navegador(mut args: impl Iterator<Item = String>) -> Result<(), String>
     while let Some(a) = args.next() {
         match a.as_str() {
             "--teste" => op.teste = true,
+            "--teste-video" => op.teste_video = true,
             "--programa" => op.programas.push(valor(&mut args, &a)?),
             "--excluir" => op.excluir.push(valor(&mut args, &a)?),
             "--sem-discord" => op.sem_discord = true,

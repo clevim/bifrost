@@ -28,31 +28,31 @@
 //!    que vai para a caixa de som. É simples, mas a mistura já está feita: não dá para
 //!    tirar o Discord nem o próprio Bifrost dela, e o espectador ouviria o eco de tudo
 //!    o que o app tocar.
-//! 2. **Captura privada com links** (o que o venmic, usado pelo Vesktop, e o parley fazem):
-//!    criamos um nó de captura nosso que **não se conecta sozinho** (`node.autoconnect =
-//!    false`) e ligamos nós mesmos as portas de saída de cada programa escolhido às
-//!    portas de entrada desse nó. Uma porta de saída no PipeWire pode ter vários links,
-//!    então o programa continua tocando normal na caixa de som e, ao mesmo tempo, manda
-//!    uma cópia só para nós. As portas de entrada do nosso nó misturam os links.
+//! 2. **Sink privado com links** (o que o venmic, usado pelo Vesktop, faz): criamos um
+//!    sink virtual nosso (`support.null-audio-sink`, que nunca vira a saída padrão) e
+//!    ligamos nós mesmos as portas de saída de cada programa escolhido às entradas dele.
+//!    Uma porta de saída no PipeWire pode ter vários links, então o programa continua
+//!    tocando normal na caixa de som e, ao mesmo tempo, manda uma cópia só para o nosso
+//!    sink, que mistura os links. A captura é o monitor desse sink.
 //!
 //! Escolhemos o **2**. Ele permite os dois modos pedidos:
 //! - [`Selecao::TudoMenos`]: todo programa que toca som, menos a lista de exclusão
 //!   (ex.: Discord) e **sempre** menos o próprio processo (sem eco);
 //! - [`Selecao::So`]: só os programas escolhidos.
 //!
-//! O venmic cria um "null sink" separado porque quer expor um microfone virtual para
-//! outros programas (o Discord) gravarem; aqui o áudio só precisa chegar ao nosso
-//! processo, então o próprio stream de captura faz o papel do sink privado. Qualquer link
-//! que chegue no nosso nó sem ter sido escolhido é apagado. Nada sobra no grafo quando o
-//! Bifrost fecha (até num travamento): os links terminam numa porta do nosso nó, e o
-//! PipeWire apaga o nó, e os links dele, quando a conexão do processo cai.
+//! Por que um sink separado e não ligar direto num stream de captura com
+//! `autoconnect=false`: o `pipewiresrc` só sai do `set_state(Playing)` quando o stream
+//! está ligado; sem programa tocando ninguém liga e a abertura travava para sempre. O sink
+//! existe antes da captura, é um driver (com a menor prioridade) e a captura do monitor
+//! dele é ligada pelo WirePlumber como qualquer gravação: abre na hora, com ou sem som.
+//!
+//! Qualquer link que chegue no sink sem ter sido escolhido é apagado. Nada sobra no grafo
+//! quando o Bifrost fecha (até num travamento): o sink pertence a um `pw-cli` filho que
+//! morre junto com o Bifrost, e o PipeWire apaga o sink, e os links dele, com a conexão.
 //!
 //! Programas que abrem som depois do início são ligados na hora (o `pw-dump -m` avisa
-//! cada nó e porta novos). Programas que fecham somem com seus links.
-//!
-//! Limitação conhecida: quando nenhum programa escolhido está tocando, o nó não recebe
-//! ciclos e não saem blocos (silêncio = nada enviado). A pipeline de mídia trata isso
-//! como pausa de áudio.
+//! cada nó e porta novos). Programas que fecham somem com seus links. Quando nenhum
+//! programa escolhido está tocando, saem blocos de silêncio.
 //!
 //! O microfone é outra faixa ([`Faixa::Microfone`]), num stream separado que se conecta
 //! sozinho à entrada padrão (ou à escolhida), com o próprio fatiador de 10 ms.

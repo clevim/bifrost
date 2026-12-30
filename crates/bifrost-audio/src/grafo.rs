@@ -23,6 +23,7 @@ use crate::{deve_capturar, Programa, Selecao};
 const TIPO_NO: &str = "PipeWire:Interface:Node";
 const TIPO_PORTA: &str = "PipeWire:Interface:Port";
 const TIPO_LINK: &str = "PipeWire:Interface:Link";
+const TIPO_CLIENTE: &str = "PipeWire:Interface:Client";
 
 /// Classe dos nós de programas tocando som.
 const CLASSE_PROGRAMA: &str = "Stream/Output/Audio";
@@ -31,7 +32,11 @@ const CLASSE_PROGRAMA: &str = "Stream/Output/Audio";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct No {
     pub nome_no: String,
+    /// `application.process.id` do próprio nó (os streams do pipewire-pulse trazem).
     pub pid: Option<u32>,
+    /// `client.id`: de quem é o nó. Streams nativos (`pw_stream`, GStreamer) não trazem o
+    /// pid no nó, só no cliente.
+    pub cliente: Option<u32>,
     /// `Some` quando é um programa tocando som (`Stream/Output/Audio`).
     pub programa: Option<Programa>,
 }
@@ -70,6 +75,8 @@ pub(crate) struct Grafo {
     pub nos: HashMap<u32, No>,
     pub portas: HashMap<u32, Porta>,
     pub links: HashMap<u32, Link>,
+    /// Cliente -> pid (`application.process.id`, ou `pipewire.sec.pid` se faltar).
+    pub clientes: HashMap<u32, u32>,
 }
 
 /// Valor de propriedade como texto (o `pw-dump` escreve números e booleanos sem aspas).
@@ -147,6 +154,20 @@ impl Grafo {
         self.nos.remove(&id);
         self.portas.remove(&id);
         self.links.remove(&id);
+        self.clientes.remove(&id);
+    }
+
+    /// Pid de quem é dono do nó: o do próprio nó ou, se faltar, o do cliente.
+    pub fn pid_do_no(&self, n: &No) -> Option<u32> {
+        n.pid
+            .or_else(|| n.cliente.and_then(|c| self.clientes.get(&c).copied()))
+    }
+
+    /// O programa do nó, com o pid resolvido pelo cliente quando o nó não traz.
+    fn programa_do_no(&self, n: &No) -> Option<Programa> {
+        let mut p = n.programa.clone()?;
+        p.pid = self.pid_do_no(n);
+        Some(p)
     }
 
     fn aplicar_objeto(&mut self, obj: &Value) {
@@ -176,6 +197,7 @@ impl Grafo {
                     No {
                         nome_no: prop(props, "node.name").unwrap_or_default(),
                         pid: prop_num(props, "application.process.id"),
+                        cliente: prop_num(props, "client.id"),
                         programa: programa_de(id, props),
                     },
                 );
@@ -204,6 +226,18 @@ impl Grafo {
                     }
                     _ => {
                         self.portas.remove(&id);
+                    }
+                }
+            }
+            Some(TIPO_CLIENTE) => {
+                match prop_num(props, "application.process.id")
+                    .or_else(|| prop_num(props, "pipewire.sec.pid"))
+                {
+                    Some(pid) => {
+                        self.clientes.insert(id, pid);
+                    }
+                    None => {
+                        self.clientes.remove(&id);
                     }
                 }
             }
@@ -236,7 +270,7 @@ impl Grafo {
         let mut v: Vec<Programa> = self
             .nos
             .values()
-            .filter_map(|n| n.programa.clone())
+            .filter_map(|n| self.programa_do_no(n))
             .collect();
         v.sort_by(|a, b| {
             a.nome
@@ -247,14 +281,25 @@ impl Grafo {
         v
     }
 
-    /// Acha o nosso nó de captura pelo `node.name` (único por captura). Se o nó informa
-    /// o pid, ele tem que ser o nosso.
-    pub fn achar_no(&self, nome_no: &str, meu_pid: u32) -> Option<u32> {
+    /// Acha o nosso nó pelo `node.name` (único por captura). Se o nó informa o pid, ele
+    /// tem que ser um dos nossos (o nosso processo ou o `pw-cli` que criou o sink).
+    pub fn achar_no(&self, nome_no: &str, pids: &[u32]) -> Option<u32> {
         self.nos
             .iter()
-            .filter(|(_, n)| n.nome_no == nome_no && n.pid.is_none_or(|p| p == meu_pid))
+            .filter(|(_, n)| {
+                n.nome_no == nome_no && self.pid_do_no(n).is_none_or(|p| pids.contains(&p))
+            })
             .map(|(id, _)| *id)
             .min()
+    }
+
+    /// O nó já tem portas de entrada (não monitor) para todos estes canais.
+    pub fn tem_entradas(&self, no: u32, canais: &[&str]) -> bool {
+        canais.iter().all(|c| {
+            self.portas
+                .values()
+                .any(|p| p.no == no && !p.saida && !p.monitor && p.canal == *c)
+        })
     }
 
     /// Ids dos links que chegam no nó `no`.
@@ -294,10 +339,10 @@ impl Grafo {
             if !porta.saida || porta.monitor || porta.no == meu_no {
                 continue;
             }
-            let Some(prog) = self.nos.get(&porta.no).and_then(|n| n.programa.as_ref()) else {
+            let Some(prog) = self.nos.get(&porta.no).and_then(|n| self.programa_do_no(n)) else {
                 continue;
             };
-            if !deve_capturar(selecao, prog, meu_pid) {
+            if !deve_capturar(selecao, &prog, meu_pid) {
                 continue;
             }
             for c in destinos(&porta.canal) {
@@ -461,12 +506,19 @@ mod testes {
     fn acha_o_proprio_no() {
         let g = grafo();
         assert_eq!(
-            g.achar_no("bifrost-captura-programas-4242-0", MEU_PID),
+            g.achar_no("bifrost-captura-programas-4242-0", &[MEU_PID]),
+            Some(MEU_NO)
+        );
+        assert_eq!(
+            g.achar_no("bifrost-captura-programas-4242-0", &[7, MEU_PID]),
             Some(MEU_NO)
         );
         // Mesmo nome, pid de outro processo: não é o nosso.
-        assert_eq!(g.achar_no("bifrost-captura-programas-4242-0", 1), None);
-        assert_eq!(g.achar_no("nao-existe", MEU_PID), None);
+        assert_eq!(g.achar_no("bifrost-captura-programas-4242-0", &[1]), None);
+        assert_eq!(g.achar_no("nao-existe", &[MEU_PID]), None);
+        // As duas entradas (FL e FR) do nosso nó; o Firefox só tem saídas.
+        assert!(g.tem_entradas(MEU_NO, &["FL", "FR"]));
+        assert!(!g.tem_entradas(70, &["FL"]));
         assert_eq!(g.links_para(MEU_NO), vec![122, 123]);
     }
 
@@ -550,6 +602,43 @@ mod testes {
                 (132, 102)
             ]
         );
+    }
+
+    /// Stream nativo (GStreamer, `pw_stream`): o pid só vem no cliente, e mesmo assim o
+    /// próprio processo fica de fora.
+    #[test]
+    fn pid_pelo_cliente() {
+        let lote: Vec<Value> = serde_json::from_str(
+            r#"[
+            {"id": 7, "type": "PipeWire:Interface:Client",
+             "info": {"props": {"application.process.id": 4242, "pipewire.sec.pid": 4242}}},
+            {"id": 8, "type": "PipeWire:Interface:Client",
+             "info": {"props": {"pipewire.sec.pid": 99}}},
+            {"id": 60, "type": "PipeWire:Interface:Node",
+             "info": {"props": {"node.name": "gst-launch-1.0", "client.id": 7,
+               "application.name": "eu-mesmo", "media.class": "Stream/Output/Audio"}}},
+            {"id": 61, "type": "PipeWire:Interface:Port",
+             "info": {"direction": "output", "props": {"node.id": 60, "audio.channel": "FL"}}},
+            {"id": 62, "type": "PipeWire:Interface:Node",
+             "info": {"props": {"node.name": "bifrost-mistura-4242-0", "client.id": 8,
+               "media.class": "Audio/Sink"}}},
+            {"id": 63, "type": "PipeWire:Interface:Port",
+             "info": {"direction": "input", "props": {"node.id": 62, "audio.channel": "FL"}}}
+            ]"#,
+        )
+        .unwrap();
+        let mut g = Grafo::default();
+        g.aplicar(&lote);
+        assert_eq!(g.programas()[0].pid, Some(4242));
+        // O sink do pw-cli (pid 99) é achado aceitando o pid dele.
+        assert_eq!(g.achar_no("bifrost-mistura-4242-0", &[4242]), None);
+        assert_eq!(g.achar_no("bifrost-mistura-4242-0", &[4242, 99]), Some(62));
+        // O próprio processo não entra; outro processo entraria.
+        assert!(g.planejar(&Selecao::default(), 4242, 62).criar.is_empty());
+        assert_eq!(g.planejar(&Selecao::default(), 1, 62).criar, vec![(61, 63)]);
+        // O cliente saiu: o pid some junto.
+        g.aplicar(&serde_json::from_str::<Vec<Value>>(r#"[{"id": 7, "info": null}]"#).unwrap());
+        assert_eq!(g.programas()[0].pid, None);
     }
 
     #[test]

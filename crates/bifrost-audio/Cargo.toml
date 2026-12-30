@@ -16,7 +16,7 @@ thiserror = "2"
 log = "0.4"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["time"] }
+rustix = { version = "1", features = ["time", "process"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Mesmas versões do bifrost-media (sem bindgen: as ligações já vêm geradas).
@@ -26,5 +26,6 @@ serde_json = "1"
 pipewire = { version = "0.10", optional = true }
 
 [dev-dependencies]
+env_logger = "0.11"
 # O parser do pw-dump é testado em qualquer plataforma.
 serde_json = "1"

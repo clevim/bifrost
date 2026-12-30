@@ -16,8 +16,9 @@ sudo pacman -Syu --needed rust base-devel pkgconf cmake nasm \
 
 O build **não precisa de clang/libclang**: nada no caminho padrão roda o `bindgen` (o
 erro `Unable to find libclang ... libLLVM.so.NN: cannot open shared object file` não
-acontece mais). O `pw-dump` e o `pw-link`, que o Bifrost usa para achar os programas com
-som e ligar o áudio deles, vêm no pacote `pipewire`.
+acontece mais). O `pw-dump`, o `pw-link` e o `pw-cli`, que o Bifrost usa para achar os
+programas com som, criar o sink virtual da captura e ligar o áudio deles, vêm no pacote
+`pipewire`.
 
 Só a feature opcional `pipewire-nativo` (implementação antiga direto no crate `pipewire`,
 desligada por padrão) precisa de `clang` e `llvm-libs`, na mesma versão
@@ -57,6 +58,15 @@ alias bp=./target/release/bifrost-prova
 bp listar-codificadores
 bp linux-navegador --teste
 ```
+
+Depois, só o áudio de verdade (vídeo de teste, sem portal): deixe um programa tocando e
+
+```sh
+bp linux-navegador --teste-video --programa spotify
+```
+
+O terminal tem que mostrar `áudio N pacotes` subindo ~100 por segundo, e a página tem
+que tocar o som do programa.
 
 `listar-codificadores` mostra, na ordem de preferência, quais funcionam de verdade (cada
 um passa por um teste de inicialização). O `--teste` usa bolinha + senoide de 440 Hz.
@@ -104,11 +114,15 @@ senão o som volta em laço.
 ### Conferir no PipeWire (opcional)
 
 ```sh
-pw-link -l | grep -A2 bifrost-captura     # links programa -> bifrost-captura-programas:input_FL/FR
+pw-link -l | grep -B1 -A2 bifrost-mistura  # programa -> bifrost-mistura-*:playback_FL/FR
+                                           # e bifrost-mistura-*:monitor_FL/FR -> captura
+pw-metadata 0 | grep default.audio.sink    # a saída padrão continua a sua (nunca bifrost-*)
 ```
 
-Os links só existem enquanto a prova roda: ao parar ela apaga os links (`pw-link -d`), e
-se ela cair o PipeWire apaga o nó de captura junto com todos os links que chegam nele.
+O sink virtual `bifrost-mistura-*` e os links só existem enquanto a prova roda: ao parar
+ela apaga os links (`pw-link -d`), fecha a captura e encerra o `pw-cli` dono do sink; se
+ela cair, o `pw-cli` morre junto (SIGKILL pelo kernel) e o PipeWire apaga o sink e todos
+os links que chegam nele.
 
 ## 5. O que observar para dizer que **passou**
 

@@ -27,6 +27,11 @@ tokio = { version = "1", features = ["rt"] }
 [dev-dependencies]
 str0m = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 
+# A prova com áudio real decodifica o Opus recebido para conferir que não é silêncio.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+gstreamer = "0.25"
+gstreamer-app = "0.25"
+
 # Pacote .deb (cargo-deb), montado no CI.
 [package.metadata.deb]
 name = "bifrost"

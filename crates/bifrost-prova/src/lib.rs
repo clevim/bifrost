@@ -3,7 +3,8 @@
 //! Prova 1 (`linux-navegador`): tela (portal) + áudio de um programa (PipeWire) →
 //! H.264 por hardware + Opus → str0m → navegador, com uma página local que mostra vídeo,
 //! áudio e as estatísticas do WebRTC. Com `--teste`, as fontes são de teste (roda em
-//! qualquer máquina com GStreamer, sem portal nem PipeWire).
+//! qualquer máquina com GStreamer, sem portal nem PipeWire). Com `--teste-video`, só o
+//! vídeo é de teste e o áudio é o dos programas de verdade (PipeWire, sem portal).
 
 pub mod http;
 
@@ -20,6 +21,8 @@ use bifrost_media::{Codificador, ConfigEnvio, ServidorWebRtc};
 pub struct Opcoes {
     /// Fontes de teste (videotestsrc + audiotestsrc).
     pub teste: bool,
+    /// Vídeo de teste (videotestsrc, sem portal) e áudio real dos programas (PipeWire).
+    pub teste_video: bool,
     /// Capturar só estes programas (vazio = todos menos `excluir`).
     pub programas: Vec<String>,
     /// Programas a deixar de fora quando `programas` está vazio.
@@ -46,6 +49,7 @@ impl Default for Opcoes {
     fn default() -> Self {
         Self {
             teste: false,
+            teste_video: false,
             programas: Vec::new(),
             excluir: Vec::new(),
             sem_discord: false,
@@ -151,15 +155,13 @@ pub fn iniciar(op: Opcoes) -> Resultado<Prova> {
         None => None,
     };
 
-    // `None` = fontes de teste; `Some((fd, nó))` = nó do portal (o fd é duplicado a cada
-    // tentativa de montar a pipeline).
-    let (pw_no, audio, microfone, fonte): (Option<NoPortal>, _, _, _) = if op.teste {
-        (
-            None,
-            None,
-            None,
-            "teste (videotestsrc + audiotestsrc)".to_string(),
-        )
+    // Vídeo: `None` = fonte de teste; `Some((fd, nó))` = nó do portal (o fd é duplicado a
+    // cada tentativa de montar a pipeline). Áudio: `audio_real` = blocos do PipeWire.
+    let audio_real = !op.teste;
+    let (pw_no, mut fonte): (Option<NoPortal>, String) = if op.teste {
+        (None, "teste (videotestsrc + audiotestsrc)".to_string())
+    } else if op.teste_video {
+        (None, "vídeo de teste (videotestsrc)".to_string())
     } else {
         #[cfg(target_os = "linux")]
         {
@@ -195,34 +197,40 @@ pub fn iniciar(op: Opcoes) -> Resultado<Prova> {
                 r
             };
             runtime = Some(rt);
-
-            let selecao = if op.programas.is_empty() {
-                let mut fora: Vec<Filtro> = op.excluir.iter().map(Filtro::nome).collect();
-                if op.sem_discord {
-                    fora.extend(Filtro::discord());
-                }
-                Selecao::TudoMenos(fora)
-            } else {
-                Selecao::So(op.programas.iter().map(Filtro::nome).collect())
-            };
-            log::info!("áudio: {selecao:?}");
-            let cap = CapturaAudio::programas(selecao).map_err(|e| e.to_string())?;
-            let audio = Some(cap.blocos().clone());
-            audio_capturas.push(cap);
-            let microfone = if op.microfone {
-                let m = CapturaAudio::microfone(None).map_err(|e| e.to_string())?;
-                let r = m.blocos().clone();
-                audio_capturas.push(m);
-                Some(r)
-            } else {
-                None
-            };
-            (Some(fonte_pw), audio, microfone, desc)
+            (Some(fonte_pw), desc)
         }
         #[cfg(not(target_os = "linux"))]
         {
             return Err("sem --teste a prova 1 só roda no Linux".into());
         }
+    };
+
+    let (audio, microfone) = if audio_real {
+        let selecao = if op.programas.is_empty() {
+            let mut fora: Vec<Filtro> = op.excluir.iter().map(Filtro::nome).collect();
+            if op.sem_discord {
+                fora.extend(Filtro::discord());
+            }
+            Selecao::TudoMenos(fora)
+        } else {
+            Selecao::So(op.programas.iter().map(Filtro::nome).collect())
+        };
+        log::info!("áudio: {selecao:?}");
+        fonte.push_str(&format!(" + áudio dos programas ({selecao:?})"));
+        let cap = CapturaAudio::programas(selecao).map_err(|e| e.to_string())?;
+        let audio = Some(cap.blocos().clone());
+        audio_capturas.push(cap);
+        let microfone = if op.microfone {
+            let m = CapturaAudio::microfone(None).map_err(|e| e.to_string())?;
+            let r = m.blocos().clone();
+            audio_capturas.push(m);
+            Some(r)
+        } else {
+            None
+        };
+        (audio, microfone)
+    } else {
+        (None, None)
     };
 
     // Monta a pipeline; com o portal, tenta DMA-BUF e, se a negociação falhar (driver ou
@@ -244,20 +252,21 @@ pub fn iniciar(op: Opcoes) -> Resultado<Prova> {
                 #[cfg(not(unix))]
                 Some(x) => match *x {},
             };
-            let (audio, microfone) = match &pw_no {
-                None => (
-                    Some(FonteAudio::Teste { frequencia: 440.0 }),
-                    op.microfone
-                        .then_some(FonteAudio::Teste { frequencia: 660.0 }),
-                ),
-                Some(_) => (
+            let (audio, microfone) = if audio_real {
+                (
                     audio
                         .as_ref()
                         .map(|r: &flume::Receiver<_>| FonteAudio::Blocos(r.clone())),
                     microfone
                         .as_ref()
                         .map(|r: &flume::Receiver<_>| FonteAudio::Blocos(r.clone())),
-                ),
+                )
+            } else {
+                (
+                    Some(FonteAudio::Teste { frequencia: 440.0 }),
+                    op.microfone
+                        .then_some(FonteAudio::Teste { frequencia: 660.0 }),
+                )
             };
             Pipeline::iniciar(ConfigPipeline {
                 video: Some(video),
