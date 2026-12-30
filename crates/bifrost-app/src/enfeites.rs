@@ -4,13 +4,15 @@
 //!   no ar (`transform: scaleX` com `cubic-bezier(.2,.7,.2,1)` em .6 s na web);
 //! - [`Varredura`]: a borda do cartão "Sua tela", que se desenha da esquerda para a
 //!   direita (`clip-path: inset(0 100% 0 0)` → `inset(0)` em .8 s);
-//! - [`Vu`]: o medidor do som.
+//! - [`Vu`]: o medidor do som. O nível chega por eventos (~15 por segundo); se eles
+//!   param (o programa ficou em silêncio e o PipeWire parou de mandar blocos, ou a
+//!   transmissão caiu), a barra cai sozinha em vez de ficar parada no último valor.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use iced::mouse;
 use iced::widget::canvas::{self, gradient, Fill, Frame, Geometry, Gradient, Path, Stroke};
-use iced::{Point, Rectangle, Renderer, Size, Theme};
+use iced::{Event, Point, Rectangle, Renderer, Size, Theme};
 
 use crate::{movimento, tema};
 
@@ -145,12 +147,67 @@ pub struct Vu {
     pub mudo: bool,
 }
 
+/// O que o medidor mostra: o último nível recebido, caindo se nada novo chega.
+#[derive(Debug, Default)]
+pub struct EstadoVu {
+    visto: f32,
+    desde: Option<Instant>,
+    exibido: f32,
+}
+
+/// Sem nível novo por este tempo, a barra começa a cair (os eventos vêm a cada ~66 ms).
+const VU_SEGURA: Duration = Duration::from_millis(180);
+/// Constante de tempo da queda (s).
+const VU_QUEDA: f32 = 0.25;
+
+impl EstadoVu {
+    /// Atualiza com o nível de agora e diz quando o próximo quadro é preciso.
+    fn atualizar(&mut self, nivel: f32, agora: Instant) -> Option<Instant> {
+        if nivel != self.visto || self.desde.is_none() {
+            self.visto = nivel;
+            self.desde = Some(agora);
+        }
+        let desde = self.desde.unwrap_or(agora);
+        let idade = agora.saturating_duration_since(desde);
+        if idade <= VU_SEGURA {
+            self.exibido = nivel;
+            return (nivel > 0.0).then_some(desde + VU_SEGURA);
+        }
+        let s = (idade - VU_SEGURA).as_secs_f32();
+        self.exibido = nivel * (-s / VU_QUEDA).exp();
+        if self.exibido < 1e-4 {
+            self.exibido = 0.0;
+            None
+        } else {
+            Some(agora)
+        }
+    }
+}
+
 impl<M> canvas::Program<M> for Vu {
-    type State = ();
+    type State = EstadoVu;
+
+    fn update(
+        &self,
+        estado: &mut EstadoVu,
+        evento: &Event,
+        _: Rectangle,
+        _: mouse::Cursor,
+    ) -> Option<canvas::Action<M>> {
+        let Event::Window(iced::window::Event::RedrawRequested(agora)) = evento else {
+            return None;
+        };
+        let proximo = estado.atualizar(if self.mudo { 0.0 } else { self.nivel }, *agora)?;
+        Some(if proximo <= *agora {
+            canvas::Action::request_redraw()
+        } else {
+            canvas::Action::request_redraw_at(proximo)
+        })
+    }
 
     fn draw(
         &self,
-        _: &(),
+        estado: &EstadoVu,
         r: &Renderer,
         _: &Theme,
         b: Rectangle,
@@ -163,7 +220,7 @@ impl<M> canvas::Program<M> for Vu {
             tema::SUP2,
         );
         // escala perceptual (o pico em dB, de -48 a 0)
-        let db = 20.0 * self.nivel.max(1e-5).log10();
+        let db = 20.0 * estado.exibido.max(1e-5).log10();
         let n = ((db + 48.0) / 48.0).clamp(0.0, 1.0);
         let w = b.width * n;
         if w > 1.0 && !self.mudo {
@@ -174,5 +231,29 @@ impl<M> canvas::Program<M> for Vu {
             );
         }
         vec![f.into_geometry()]
+    }
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    #[test]
+    fn vu_cai_sozinho_quando_os_niveis_param() {
+        let t0 = Instant::now();
+        let mut e = EstadoVu::default();
+        assert!(e.atualizar(0.8, t0).is_some());
+        assert_eq!(e.exibido, 0.8);
+        // logo depois, ainda segura o valor
+        e.atualizar(0.8, t0 + Duration::from_millis(100));
+        assert_eq!(e.exibido, 0.8);
+        // sem nível novo, cai e para de pedir quadros
+        e.atualizar(0.8, t0 + Duration::from_millis(600));
+        assert!(e.exibido < 0.8 * 0.25);
+        assert!(e.atualizar(0.8, t0 + Duration::from_secs(10)).is_none());
+        assert_eq!(e.exibido, 0.0);
+        // nível novo: sobe na hora
+        e.atualizar(0.5, t0 + Duration::from_secs(11));
+        assert_eq!(e.exibido, 0.5);
     }
 }

@@ -342,7 +342,7 @@ fn entrada<'a>(app: &'a App, e: &'a Entrada) -> El<'a> {
         .width(440)
         .style(tema::cartao_entrada);
     stack![
-        particulas_fundo(app, false, false),
+        particulas_fundo(app, app.minimizada, false),
         container(scrollable(container(cartao).center_x(Fill).padding(24)).style(tema::rolagem))
             .center(Fill),
     ]
@@ -361,36 +361,41 @@ fn tela_sala<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
                 .into();
         }
     }
-    let mut principal = column![cabecalho(app, s), faixa(app, s)];
-    if let Some((t, _)) = &app.aviso {
-        principal = principal.push(
-            container(
-                button(text(t).size(13.5).color(tema::ALERTA))
-                    .padding([8, 14])
-                    .width(Fill)
-                    .style(|_, _| button::Style {
-                        background: Some(tema::AVISO_FUNDO.into()),
-                        text_color: tema::ALERTA,
-                        ..Default::default()
-                    })
-                    .on_press(Message::FecharAviso),
-            )
-            .width(Fill),
-        );
-    }
-    principal
-        .push(
-            row![
-                menu(app, s),
-                container(space::vertical())
-                    .width(1)
-                    .height(Fill)
-                    .style(tema::linha),
-                palco(app, s),
-            ]
-            .height(Fill),
+    // O aviso tem sempre o seu lugar na coluna (vazio quando não há aviso). O iced casa o
+    // estado dos widgets pela posição: se o aviso entrasse e saísse da lista, tudo o que
+    // vem depois dele (o grafo vivo, a rolagem do menu, os campos) perderia o estado e
+    // recomeçaria do zero a cada aviso.
+    let aviso: El = match &app.aviso {
+        Some((t, _)) => container(
+            button(text(t).size(13.5).color(tema::ALERTA))
+                .padding([8, 14])
+                .width(Fill)
+                .style(|_, _| button::Style {
+                    background: Some(tema::AVISO_FUNDO.into()),
+                    text_color: tema::ALERTA,
+                    ..Default::default()
+                })
+                .on_press(Message::FecharAviso),
         )
-        .into()
+        .width(Fill)
+        .into(),
+        None => space::horizontal().into(),
+    };
+    column![
+        cabecalho(app, s),
+        faixa(app, s),
+        aviso,
+        row![
+            menu(app, s),
+            container(space::vertical())
+                .width(1)
+                .height(Fill)
+                .style(tema::linha),
+            palco(app, s),
+        ]
+        .height(Fill),
+    ]
+    .into()
 }
 
 fn medidas_texto(s: &Sala) -> (String, Color) {
@@ -592,6 +597,23 @@ fn sua_tela<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
             ),
         };
         c = c.push(principal);
+        // ver/esconder o próprio tile no palco (como no Discord)
+        if let (true, Some(camera)) = (s.eu.no_ar(), s.motor.transmitindo()) {
+            let vendo = s.motor.vista_propria().is_some();
+            let t = match (camera, vendo) {
+                (true, true) => "Esconder minha câmera",
+                (true, false) => "Ver minha câmera",
+                (false, true) => "Esconder minha transmissão",
+                (false, false) => "Ver minha transmissão",
+            };
+            c = c.push(botao_largo(
+                if camera { &icones::CAM } else { &icones::TELA },
+                t,
+                tema::GEADA,
+                tema::botao,
+                Some(Message::VerPropria(!vendo)),
+            ));
+        }
         if s.eu.estado == EstadoEu::Fora {
             c = c.push(botao_largo(
                 &icones::CAM,
@@ -1048,7 +1070,7 @@ pub fn titulo_do_palco(s: &Sala) -> String {
 }
 
 fn palco<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
-    if s.tiles.is_empty() {
+    if s.tiles.is_empty() && s.motor.vista_propria().is_none() {
         let (titulo, sub) = mensagem_do_palco(s);
         let sub = sub.to_string();
         let mensagem_desde = if s.mensagem.0 == titulo {
@@ -1093,6 +1115,7 @@ fn palco<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
                     });
                 }
                 grafo::No {
+                    id,
                     nome: p.nome.clone(),
                     cor: tema::cor_de(&id.to_string()),
                     voce,
@@ -1101,7 +1124,9 @@ fn palco<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
                 }
             })
             .collect();
-        let pausado = !app.focada && s.eu.no_ar();
+        // Só para quando a janela não aparece. Perder o foco (clicar em outra janela) não
+        // pausa nada: a janela continua à vista e tem de continuar viva.
+        let pausado = app.minimizada;
         let g = Grafo {
             nos,
             titulo,
@@ -1131,6 +1156,7 @@ fn palco<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
 
 fn grade_de_tiles<'a>(app: &'a App, s: &'a Sala, tamanho: Size) -> El<'a> {
     const ESPACO: f32 = 10.0;
+    let propria = s.motor.vista_propria();
     if let Some(d) = s.destaque.filter(|d| s.assistindo(*d)) {
         // destaque: uma grande, as outras numa tira ao lado
         let resto: Vec<&Tile> = s.tiles.iter().filter(|t| t.emissor != d).collect();
@@ -1142,11 +1168,18 @@ fn grade_de_tiles<'a>(app: &'a App, s: &'a Sala, tamanho: Size) -> El<'a> {
         let Some(grande) = grande else {
             return space().into();
         };
-        if resto.is_empty() {
+        if resto.is_empty() && propria.is_none() {
             return container(grande).center(Fill).into();
         }
         let tira_w = (tamanho.width * 0.2).clamp(180.0, 300.0);
         let mut tira = column![].spacing(ESPACO);
+        if let Some(v) = propria {
+            tira = tira.push(
+                container(tile_proprio(app, s, v))
+                    .width(tira_w)
+                    .height(tira_w * 9.0 / 16.0),
+            );
+        }
         for t in resto {
             tira = tira.push(
                 container(tile(app, s, t, false))
@@ -1161,16 +1194,87 @@ fn grade_de_tiles<'a>(app: &'a App, s: &'a Sala, tamanho: Size) -> El<'a> {
         .spacing(ESPACO)
         .into();
     }
-    let (colunas, w, h) = sala::grade(s.tiles.len(), tamanho.width, tamanho.height, ESPACO);
+    let n = s.tiles.len() + usize::from(propria.is_some());
+    let (colunas, w, h) = sala::grade(n, tamanho.width, tamanho.height, ESPACO);
+    // o seu primeiro, depois quem você assiste
+    let mut itens: Vec<El<'a>> = Vec::with_capacity(n);
+    if let Some(v) = propria {
+        itens.push(tile_proprio(app, s, v));
+    }
+    itens.extend(s.tiles.iter().map(|t| tile(app, s, t, false)));
     let mut linhas = column![].spacing(ESPACO).align_x(Alignment::Center);
-    for grupo in s.tiles.chunks(colunas) {
+    let mut itens = itens.into_iter().peekable();
+    while itens.peek().is_some() {
         let mut r = row![].spacing(ESPACO);
-        for t in grupo {
-            r = r.push(container(tile(app, s, t, false)).width(w).height(h));
+        for e in itens.by_ref().take(colunas.max(1)) {
+            r = r.push(container(e).width(w).height(h));
         }
         linhas = linhas.push(r);
     }
     container(linhas).center(Fill).into()
+}
+
+/// O seu tile: a sua câmera (espelhada, como num espelho; quem assiste vê normal) ou a
+/// sua transmissão, direto do ramo local da pipeline (sem rede, sem codificar de novo).
+/// Sem som: tocar o próprio áudio daria eco.
+fn tile_proprio<'a>(app: &'a App, s: &'a Sala, v: motor::VistaPropria) -> El<'a> {
+    let cor = s
+        .voce
+        .map(|id| tema::cor_de(&id.to_string()))
+        .unwrap_or(tema::GEADA);
+    let imagem = shader(video::Tela {
+        painel: v.painel,
+        criado: v.desde,
+        espelhar: v.camera,
+        reduzir: app.reduzir,
+    })
+    .width(Fill)
+    .height(Fill);
+    let selo = container(text("você").size(12).font(tema::FONTE_600))
+        .padding([2, 9])
+        .style(tema::selo(true));
+    let barra = container(
+        row![
+            container(space().width(8).height(8)).style(move |_: &iced::Theme| container::Style {
+                background: Some(cor.into()),
+                border: iced::border::rounded(4),
+                ..Default::default()
+            }),
+            text(if v.camera { "Sua câmera" } else { "Sua tela" })
+                .size(14)
+                .font(tema::FONTE_600)
+                .wrapping(text::Wrapping::None),
+            selo,
+            text("só você vê, sem som")
+                .size(12.5)
+                .color(tema::MEDIDAS)
+                .wrapping(text::Wrapping::None),
+            space::horizontal(),
+            botao_icone(
+                &icones::X,
+                "Esconder (você continua no ar)",
+                false,
+                Message::VerPropria(false),
+            ),
+        ]
+        .spacing(9)
+        .align_y(Alignment::Center),
+    )
+    .padding(Padding {
+        top: 22.0,
+        bottom: 6.0,
+        left: 12.0,
+        right: 6.0,
+    })
+    .width(Fill)
+    .style(tema::barra_tile);
+    container(stack![imagem, column![space::vertical(), barra]])
+        .width(Fill)
+        .height(Fill)
+        .padding(1)
+        .clip(true)
+        .style(tema::moldura_tile(false))
+        .into()
 }
 
 fn medidas_tile(t: &Tile) -> String {

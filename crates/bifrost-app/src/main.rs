@@ -48,7 +48,11 @@ const ICONE_PNG: &[u8] = include_bytes!("../../../assets/favicon.png");
 fn main() -> iced::Result {
     env_logger::Builder::from_env(
         env_logger::Env::default()
-            .default_filter_or("info,str0m=warn,wgpu=warn,naga=warn,iced_wgpu=warn"),
+            // iced_winit em info despeja os atributos da janela, com os bytes do ícone
+            // (dezenas de milhares de linhas) a cada abertura
+            .default_filter_or(
+                "info,str0m=warn,wgpu=warn,naga=warn,iced_wgpu=warn,iced_winit=warn",
+            ),
     )
     .init();
     iced::application(App::novo, App::update, App::view)
@@ -65,6 +69,9 @@ fn main() -> iced::Result {
             size: Size::new(1280.0, 800.0),
             min_size: Some(Size::new(880.0, 560.0)),
             icon: icone_da_janela(),
+            // Sem isto o iced fecha a janela sozinho e o CloseRequested nunca chega:
+            // o app saía sem se despedir do servidor (que registrava a queda).
+            exit_on_close_request: false,
             ..Default::default()
         })
         .run()
@@ -108,6 +115,13 @@ pub struct App {
     pub reduzir: bool,
     pub janela: Option<window::Id>,
     pub focada: bool,
+    /// Fechando a janela: espera o motor parar antes de fechar.
+    pub fechando: Option<window::Id>,
+    /// Janela minimizada (só o X11 e o Windows contam; no Wayland o compositor já para
+    /// de mandar quadros para uma janela que não aparece). Perder o foco não pausa nada.
+    pub minimizada: bool,
+    /// O sistema sabe dizer se a janela está minimizada? (No Wayland, não.)
+    pub sabe_minimizada: bool,
     pub aviso: Option<(String, Instant)>,
     /// A abertura da logo começa no primeiro quadro desenhado (a GPU pode demorar a subir).
     pub desenhou: bool,
@@ -117,6 +131,8 @@ pub struct App {
 pub enum Message {
     Quadro(Instant),
     Janela(window::Id, window::Event),
+    ConferirMinimizada,
+    Minimizada(Option<bool>),
     MenosMovimento(bool),
     Esc,
     FecharAviso,
@@ -135,8 +151,12 @@ pub enum Message {
     // sala
     Motor(Evento),
     MotorParou,
+    /// O limite de espera para fechar a janela passou.
+    FecharJa(window::Id),
     Compartilhar(Fonte),
     PararCompartilhar,
+    /// Ver ou esconder o seu tile (sua câmera / sua tela).
+    VerPropria(bool),
     Silenciar,
     AbrirProgramas,
     Programas(Result<Vec<motor::ProgramaSom>, String>),
@@ -192,6 +212,9 @@ impl App {
             reduzir,
             janela: None,
             focada: true,
+            fechando: None,
+            minimizada: false,
+            sabe_minimizada: true,
             aviso: None,
             desenhou: false,
         };
@@ -239,6 +262,9 @@ impl App {
             Tela::Sala(s) => {
                 s.ar_mudou.is_some_and(|i| recente(i, 0.9))
                     || s.pessoas.values().any(|p| recente(p.chegou, 0.5))
+                    // a linha nova de "Ao vivo" aparece com o relógio da interface
+                    // (`agora`): sem quadros, ficaria transparente até a próxima mensagem
+                    || s.no_ar.values().any(|t| recente(t.desde, 0.5))
                     || s.link_copiado.is_some_and(|i| recente(i, 0.4))
             }
         }
@@ -258,6 +284,12 @@ impl App {
         if self.animando() {
             subs.push(window::frames().map(Message::Quadro));
         }
+        // sem foco, confere de vez em quando se a janela foi minimizada (ou voltou)
+        if !self.focada && self.sabe_minimizada {
+            subs.push(
+                iced::time::every(Duration::from_secs(1)).map(|_| Message::ConferirMinimizada),
+            );
+        }
         if let Tela::Sala(s) = &self.tela {
             if s.programas_abertos {
                 subs.push(
@@ -267,6 +299,15 @@ impl App {
         }
         if self.aviso.is_some() {
             subs.push(iced::time::every(Duration::from_millis(500)).map(Message::Quadro));
+        }
+        // "Link copiado" volta a "Convidar" sozinho em 2 s, também com "reduzir movimento"
+        // (sem mensagem nenhuma, a interface não seria reconstruída e o rótulo ficaria)
+        if let Tela::Sala(s) = &self.tela {
+            if s.link_copiado
+                .is_some_and(|i| movimento::decorrido(i, self.agora) < 2.0)
+            {
+                subs.push(iced::time::every(Duration::from_millis(250)).map(Message::Quadro));
+            }
         }
         Subscription::batch(subs)
     }
@@ -303,10 +344,32 @@ impl App {
             Message::Janela(id, e) => {
                 self.janela = Some(id);
                 match e {
-                    window::Event::Focused => self.focada = true,
-                    window::Event::Unfocused => self.focada = false,
+                    window::Event::Focused => {
+                        self.focada = true;
+                        self.minimizada = false;
+                    }
+                    window::Event::Unfocused => {
+                        self.focada = false;
+                        return window::is_minimized(id).map(Message::Minimizada);
+                    }
+                    // o Windows avisa a minimização com tamanho zero
+                    window::Event::Resized(t) => {
+                        self.minimizada = t.width < 1.0 || t.height < 1.0;
+                    }
                     window::Event::CloseRequested => return self.fechar_tudo(id),
                     _ => {}
+                }
+                Task::none()
+            }
+            Message::ConferirMinimizada => match self.janela {
+                Some(id) => window::is_minimized(id).map(Message::Minimizada),
+                None => Task::none(),
+            },
+            Message::Minimizada(m) => {
+                // `None`: o sistema não sabe dizer (Wayland); fica como estava
+                match m {
+                    Some(m) => self.minimizada = m,
+                    None => self.sabe_minimizada = false,
                 }
                 Task::none()
             }
@@ -374,7 +437,11 @@ impl App {
                 }),
             },
             Message::Motor(e) => self.evento(e),
-            Message::MotorParou => Task::none(),
+            Message::MotorParou => match self.fechando {
+                Some(id) => window::close(id),
+                None => Task::none(),
+            },
+            Message::FecharJa(id) => window::close(id),
             Message::TrocarSala => {
                 if let Tela::Sala(s) = &mut self.tela {
                     s.motor.enviar(Comando::Sair);
@@ -406,13 +473,21 @@ impl App {
         Task::none()
     }
 
+    /// Fecha a janela só depois que o motor parou a transmissão e saiu da sala (o
+    /// `MotorParou` chega quando o laço do motor termina), com um limite para não
+    /// prender a janela se algo travar.
     fn fechar_tudo(&mut self, id: window::Id) -> Task<Message> {
-        if let Tela::Sala(s) = &self.tela {
-            s.motor.enviar(Comando::Sair);
+        let Tela::Sala(s) = &self.tela else {
+            return window::close(id);
+        };
+        if self.fechando.is_some() {
+            return Task::none();
         }
-        // dá um instante para o "sair" educado chegar ao servidor
-        Task::perform(tokio::time::sleep(Duration::from_millis(350)), |_| ())
-            .then(move |_| window::close(id))
+        self.fechando = Some(id);
+        s.motor.enviar(Comando::Sair);
+        Task::perform(tokio::time::sleep(Duration::from_secs(7)), move |_| {
+            Message::FecharJa(id)
+        })
     }
 
     fn modo_janela(&self, modo: window::Mode) -> Task<Message> {
@@ -679,9 +754,7 @@ impl App {
             return Task::none();
         };
         match t {
-            EventoTransmissao::Escolhendo => {
-                s.eu.estado = EstadoEu::Abrindo("Escolha a tela na janela do sistema…")
-            }
+            EventoTransmissao::Escolhendo(texto) => s.eu.estado = EstadoEu::Abrindo(texto),
             EventoTransmissao::Iniciando => {
                 s.eu.estado = EstadoEu::Abrindo("Preparando a transmissão…")
             }
@@ -757,6 +830,10 @@ impl App {
                     s.eu.estado = EstadoEu::Parando;
                     s.motor.enviar(Comando::PararTransmissao);
                 }
+                Task::none()
+            }
+            Message::VerPropria(ver) => {
+                s.motor.mostrar_propria(ver);
                 Task::none()
             }
             Message::Silenciar => {
