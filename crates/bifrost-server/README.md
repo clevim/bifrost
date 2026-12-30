@@ -175,6 +175,15 @@ de 100); ping do servidor a cada 25 s e queda após 60 s sem nada do cliente (a
 Cloudflare corta WebSocket ocioso em ~100 s); 10 s para mandar o `entrar`; sala
 vazia some depois de 10 min. JSON inválido fecha só aquela conexão (código 1007).
 
+Códigos no log (`conexão encerrada codigo=…`): 1009 = mensagem acima de 64 KiB, 1008 =
+recusado, mensagens demais, fila cheia, sala encerrada ou mensagem antes do `entrar`,
+1007 = JSON ou texto inválido, 1003 = mensagem binária, 1002 = erro de protocolo, 1001 =
+tempo esgotado, 1011 = outro erro do WebSocket. Quem fecha o TCP sem o Close do
+WebSocket (processo que sai com a conexão aberta, morto, rede caiu) aparece como
+`conexão caiu sem fechamento` (o 1006 da RFC 6455, que nunca vai num Close); saída
+educada (`sair` + Close) não deixa linha nenhuma. Antes todo erro de leitura saía como
+`codigo=1009 motivo="erro no websocket"`, inclusive o app fechado.
+
 ## Modo dev
 
 ```sh

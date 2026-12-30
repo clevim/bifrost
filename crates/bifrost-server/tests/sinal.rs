@@ -476,10 +476,88 @@ async fn limites_de_taxa_e_tamanho() {
     let _ = g.drenar(Duration::from_millis(200)).await;
     let _ = g.ws_mandar_texto_cru(grande).await;
     match g.receber(Duration::from_secs(5)).await {
-        Recebido::Fechou(c) => assert!(c.is_none() || c == Some(1009), "código {c:?}"),
+        Recebido::Fechou(c) => assert_eq!(c, Some(1009)),
         Recebido::Msg(m) => panic!("não devia aceitar: {m:?}"),
         Recebido::Nada => panic!("não fechou"),
     }
+    s.parar().await;
+}
+
+/// Log do servidor deste teste (o runtime do `#[tokio::test]` roda tudo nesta thread,
+/// então o `set_default` pega as tarefas do servidor também).
+#[derive(Clone, Default)]
+struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Log {
+    fn instalar(&self) -> tracing::subscriber::DefaultGuard {
+        let l = self.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || l.clone())
+            .finish();
+        tracing::subscriber::set_default(sub)
+    }
+    fn texto(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+/// O caso dos logs do app: quem assiste fecha o app (o processo some com o WebSocket
+/// aberto, sem `sair` nem Close). Antes o servidor registrava `codigo=1009
+/// motivo="erro no websocket"` ("mensagem grande demais"), sem mensagem grande nenhuma.
+#[tokio::test]
+async fn cliente_que_some_sem_fechar_nao_e_1009() {
+    let log = Log::default();
+    let _g = log.instalar();
+    let s = servidor().await;
+    let sala = s.estado.criar_sala(&dono()).unwrap();
+    let mut a = entrar(
+        s.addr,
+        None,
+        &sala.sala,
+        &sala.convite_espectador,
+        Papel::Espectador,
+        "fica",
+    )
+    .await;
+    let b = entrar(
+        s.addr,
+        None,
+        &sala.sala,
+        &sala.convite_espectador,
+        Papel::Espectador,
+        "some",
+    )
+    .await;
+    let id_b = b.id.unwrap();
+    // Some: o TCP fecha sem o Close do WebSocket (como o processo que morre).
+    drop(b);
+    a.esperar(|m| matches!(m, DoServidor::Saiu { quem } if *quem == id_b))
+        .await;
+    // Saída educada (`sair` + Close) não deixa nada no log.
+    a.mandar(&DoCliente::Sair).await;
+    assert_eq!(a.esperar_fechar().await, Some(1000));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let t = log.texto();
+    assert!(!t.contains("1009"), "log:\n{t}");
+    assert_eq!(
+        t.matches("conexão caiu sem fechamento").count(),
+        1,
+        "log:\n{t}"
+    );
+    assert!(t.contains("o cliente sumiu sem fechar"), "log:\n{t}");
+    assert!(!t.contains("conexão encerrada"), "log:\n{t}");
     s.parar().await;
 }
 

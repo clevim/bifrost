@@ -796,6 +796,38 @@ async fn ws(
 /// Fim de uma conexão: código e motivo do Close.
 type Fim = (u16, &'static str);
 
+/// Código (só para o log) de uma conexão que caiu sem o Close: o app fechou sem
+/// `sair`, o processo morreu, a rede caiu. É o 1006 da RFC 6455 (§7.1.5), que "MUST NOT
+/// be set as a status code in a Close control frame": não vai Close nenhum (o outro
+/// lado já não está lá para ler).
+pub(crate) const SUMIU: u16 = 1006;
+
+/// Código e motivo para um erro de leitura do WebSocket.
+///
+/// Antes, todo erro virava 1009 ("mensagem grande demais"), inclusive o mais comum: o
+/// cliente fechar o TCP sem o Close (`ResetWithoutClosingHandshake`), que é só alguém
+/// indo embora sem se despedir.
+pub(crate) fn fim_por_erro(e: axum::Error) -> Fim {
+    use tokio_tungstenite::tungstenite::error::{Error as E, ProtocolError};
+    let e = e.into_inner();
+    let Some(e) = e.downcast_ref::<E>() else {
+        tracing::debug!(erro = %e, "erro de leitura do websocket");
+        return (1011, "erro no websocket");
+    };
+    tracing::debug!(erro = %e, "erro de leitura do websocket");
+    match e {
+        // Mensagem ou quadro acima de `max_mensagem`.
+        E::Capacity(_) => (1009, "mensagem grande demais"),
+        E::Protocol(ProtocolError::ResetWithoutClosingHandshake)
+        | E::Io(_)
+        | E::ConnectionClosed
+        | E::AlreadyClosed => (SUMIU, "o cliente sumiu sem fechar"),
+        E::Utf8(_) => (1007, "texto inválido"),
+        E::Protocol(_) => (1002, "erro de protocolo"),
+        _ => (1011, "erro no websocket"),
+    }
+}
+
 struct Sessao {
     estado: Arc<Estado>,
     identidade: Option<Identidade>,
@@ -828,6 +860,7 @@ async fn conexao(estado: Arc<Estado>, socket: WebSocket, identidade: Option<Iden
                         continue;
                     };
                     let Ok(t) = serde_json::to_string(&m) else { continue };
+                    tracing::trace!(tipo = m.tipo(), bytes = t.len(), "ws →");
                     if tx_ws.send(Message::Text(t.into())).await.is_err() {
                         break;
                     }
@@ -845,6 +878,10 @@ async fn conexao(estado: Arc<Estado>, socket: WebSocket, identidade: Option<Iden
                         }
                     }
                     let (code, motivo) = r.unwrap_or((1000, ""));
+                    if code == SUMIU {
+                        // Sem Close: a conexão já caiu (e 1006 não pode ir num Close).
+                        break;
+                    }
                     let _ = tx_ws
                         .send(Message::Close(Some(CloseFrame { code, reason: motivo.into() })))
                         .await;
@@ -868,8 +905,10 @@ async fn conexao(estado: Arc<Estado>, socket: WebSocket, identidade: Option<Iden
         ultimo_pedir_chave: HashMap::new(),
     };
     let fim = sessao.ler(&mut rx_ws).await;
-    if fim.0 != 1000 {
-        tracing::info!(codigo = fim.0, motivo = fim.1, "conexão encerrada");
+    match fim.0 {
+        1000 => {}
+        SUMIU => tracing::info!(motivo = fim.1, "conexão caiu sem fechamento"),
+        _ => tracing::info!(codigo = fim.0, motivo = fim.1, "conexão encerrada"),
     }
     if let Some((sala, id, _)) = sessao.dentro.take() {
         sessao.estado.sair(&sala, id);
@@ -878,8 +917,13 @@ async fn conexao(estado: Arc<Estado>, socket: WebSocket, identidade: Option<Iden
     let _ = fim_tx.send(fim);
     // Fechamento educado: depois do nosso Close, lê (e descarta) até o Close do
     // cliente ou 1 s. Fechar o TCP com dados ainda chegando gera RST, e o cliente
-    // pode perder o nosso Close (e o motivo).
-    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+    // pode perder o nosso Close (e o motivo). Conexão que já caiu: nada a esperar.
+    let prazo = if fim.0 == SUMIU {
+        Duration::ZERO
+    } else {
+        Duration::from_secs(1)
+    };
+    let _ = tokio::time::timeout(prazo, async {
         while let Some(Ok(m)) = rx_ws.next().await {
             if matches!(m, Message::Close(_)) {
                 break;
@@ -935,7 +979,7 @@ impl Sessao {
                 Err(_) => return (1001, "tempo esgotado"),
                 Ok(None) => return (1000, ""),
                 // Erro de protocolo, inclusive mensagem acima do limite de tamanho.
-                Ok(Some(Err(_))) => return (1009, "erro no websocket"),
+                Ok(Some(Err(e))) => return fim_por_erro(e),
                 Ok(Some(Ok(m))) => m,
             };
             if !self.balde.gastar(Instant::now()) {
@@ -948,6 +992,7 @@ impl Sessao {
                         Ok(m) => m,
                         Err(_) => return (1007, "json inválido"),
                     };
+                    tracing::trace!(tipo = m.tipo(), bytes = t.len(), "ws ←");
                     if let Some(fim) = self.tratar(m) {
                         return fim;
                     }
@@ -1078,5 +1123,46 @@ impl Sessao {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+    use tokio_tungstenite::tungstenite::error::{CapacityError, Error as E, ProtocolError};
+
+    fn fim(e: E) -> Fim {
+        fim_por_erro(axum::Error::new(e))
+    }
+
+    #[test]
+    fn so_mensagem_grande_vira_1009() {
+        assert_eq!(
+            fim(E::Capacity(CapacityError::MessageTooLong {
+                size: 70_000,
+                max_size: 65_536
+            }))
+            .0,
+            1009
+        );
+        // O cliente fechou o TCP sem Close (app fechado, processo morto): não é 1009.
+        assert_eq!(
+            fim(E::Protocol(ProtocolError::ResetWithoutClosingHandshake)).0,
+            SUMIU
+        );
+        assert_eq!(
+            fim(E::Io(std::io::Error::from(
+                std::io::ErrorKind::ConnectionReset
+            )))
+            .0,
+            SUMIU
+        );
+        assert_eq!(fim(E::Utf8("x".into())).0, 1007);
+        assert_eq!(
+            fim(E::Protocol(ProtocolError::UnmaskedFrameFromClient)).0,
+            1002
+        );
+        // Erro que não é do tungstenite.
+        assert_eq!(fim_por_erro(axum::Error::new(std::fmt::Error)).0, 1011);
     }
 }

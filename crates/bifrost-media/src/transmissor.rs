@@ -403,6 +403,14 @@ struct Laco {
 }
 
 impl Laco {
+    /// Atualiza o que [`Transmissor::espectadores`] devolve.
+    fn contar(&self) {
+        self.conectados.store(
+            self.espectadores.iter().filter(|e| e.conectado).count(),
+            Ordering::Relaxed,
+        );
+    }
+
     fn avisar(&self, e: EventoTransmissor) {
         if let Err(flume::TrySendError::Full(e)) = self.eventos.try_send(e) {
             log::debug!("transmissor: fila de eventos cheia; perdido {e:?}");
@@ -437,9 +445,6 @@ impl Laco {
             for e in self.espectadores.iter_mut() {
                 proximo = proximo.min(e.poll(&self.socket, &mut pedir_chave, &mut avisos));
             }
-            for a in avisos {
-                self.avisar(a);
-            }
 
             // Quem morreu ou não conectou no prazo sai da lista.
             let prazo = self.cfg.prazo_conectar;
@@ -458,13 +463,15 @@ impl Laco {
                 }
                 fica
             });
+            // A contagem antes dos avisos: quem recebe `Conectado`/`Desconectado` e
+            // consulta `espectadores()` já vê o número novo.
+            self.contar();
+            for a in avisos {
+                self.avisar(a);
+            }
             for p in saiu {
                 self.avisar(EventoTransmissor::Desconectado(p));
             }
-            self.conectados.store(
-                self.espectadores.iter().filter(|e| e.conectado).count(),
-                Ordering::Relaxed,
-            );
             if pedir_chave {
                 self.controle.pedir_quadro_chave();
             }
@@ -559,6 +566,7 @@ impl Laco {
                 });
                 if self.espectadores.len() != antes {
                     log::info!("espectador {peer} removido");
+                    self.contar();
                     self.avisar(EventoTransmissor::Desconectado(peer));
                 }
             }

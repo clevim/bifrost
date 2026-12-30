@@ -8,7 +8,8 @@
 //!
 //! Opções: `--servidor URL` (padrão `http://127.0.0.1:8090`), `--udp IP:PORTA`
 //! (padrão `0.0.0.0:0`), `--hardware` (usa o melhor codificador da máquina em vez do
-//! x264), `--nome NOME`, `--tamanho 1280x720`, `--frequencia HZ` (do seno de teste).
+//! x264), `--nome NOME`, `--tamanho 1280x720`, `--frequencia HZ` (do seno de teste),
+//! `--manter-sala` (ao sair, não encerra a sala criada: quem assiste continua nela).
 //! Pelo Cloudflare Access: `BIFROST_CF_ID` e `BIFROST_CF_SEGREDO` (service token).
 //!
 //! Várias transmissões na mesma sala: o primeiro emissor imprime a linha para os
@@ -33,12 +34,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut tamanho = (1280u32, 720u32);
     let mut frequencia = 440.0f64;
     let mut sala_existente: Option<(String, String)> = None;
+    let mut manter_sala = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--servidor" => servidor = args.next().ok_or("falta a URL")?,
             "--udp" => udp = args.next().ok_or("falta IP:PORTA")?,
             "--hardware" => hardware = true,
+            "--manter-sala" => manter_sala = true,
             "--nome" => nome = args.next().ok_or("falta o nome")?,
             "--tamanho" => {
                 let t = args.next().ok_or("falta LARGURAxALTURA")?;
@@ -133,7 +136,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ = tokio::signal::ctrl_c() => {
                 println!("saindo…");
                 emissor.sair().await;
-                if criou {
+                if criou && !manter_sala {
                     let _ = api.encerrar_sala(&sala).await;
                 }
                 break;

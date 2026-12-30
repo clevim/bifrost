@@ -299,6 +299,31 @@ fn encerrar_pw_cli(filho: &mut Child, stdin: Option<ChildStdin>) {
     let _ = filho.wait();
 }
 
+/// SIGTERM, espera até `prazo` e, se o processo não sair, SIGKILL. Sempre espera o
+/// processo (nada de zumbi).
+fn encerrar_com_prazo(filho: &mut Child, prazo: Duration) {
+    if let Ok(Some(_)) = filho.try_wait() {
+        return;
+    }
+    let pid = i32::try_from(filho.id())
+        .ok()
+        .and_then(rustix::process::Pid::from_raw);
+    let termo = pid
+        .is_some_and(|p| rustix::process::kill_process(p, rustix::process::Signal::TERM).is_ok());
+    if termo {
+        let fim = Instant::now() + prazo;
+        while Instant::now() < fim {
+            match filho.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                Err(_) => break,
+            }
+        }
+    }
+    let _ = filho.kill();
+    let _ = filho.wait();
+}
+
 fn erro_gst(e: impl std::fmt::Display) -> Erro {
     Erro::PipeWire(e.to_string())
 }
@@ -393,15 +418,26 @@ fn apagar_link(id: u32) {
 }
 
 /// O `pw-dump -m` rodando, com a thread que lê a saída dele.
+///
+/// Para parar: SIGTERM, não SIGKILL. O `pw-dump` escreve a saída uma linha por
+/// `write()`; morto com SIGKILL no meio de uma atualização, ele deixa um array JSON pela
+/// metade, cortado no começo de uma linha (o `EOF while parsing a value at line N column
+/// 0` dos logs). Com SIGTERM ele termina o array que está escrevendo e sai (o sinal é
+/// tratado no laço dele, entre um despejo e outro). SIGKILL só se não sair no prazo.
 struct Monitor {
     filho: Child,
     leitor: Option<JoinHandle<()>>,
+    /// Nós pedimos para parar: um fim cortado (só depois do SIGKILL) é esperado.
+    parando: Arc<AtomicBool>,
 }
+
+/// Prazo para o `pw-dump -m` sair depois do SIGTERM (ele termina o array da vez).
+const PRAZO_SAIR_PW_DUMP: Duration = Duration::from_secs(1);
 
 impl Monitor {
     fn iniciar(tx: flume::Sender<Msg>, geracao: u64) -> Result<Self, String> {
         let mut filho = comando(PW_DUMP)
-            .arg("-m")
+            .args(["-m", "-N"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -411,12 +447,18 @@ impl Monitor {
             let _ = filho.wait();
             return Err("pw-dump sem saída padrão".into());
         };
+        let parando = Arc::new(AtomicBool::new(false));
+        let parando_leitor = parando.clone();
         let leitor = std::thread::Builder::new()
             .name("bifrost-audio-pw-dump".into())
             .spawn(move || {
                 let r = grafo::ler_lotes(saida, |lote| tx.send(Msg::Lote(geracao, lote)).is_ok());
                 if let Err(e) = r {
-                    log::warn!("{e}");
+                    if parando_leitor.load(Ordering::SeqCst) {
+                        log::debug!("pw-dump -m parado no meio da saída: {e}");
+                    } else {
+                        log::warn!("{e}");
+                    }
                 }
                 let _ = tx.send(Msg::FimDump(geracao));
             });
@@ -424,6 +466,7 @@ impl Monitor {
             Ok(l) => Ok(Self {
                 filho,
                 leitor: Some(l),
+                parando,
             }),
             Err(e) => {
                 let _ = filho.kill();
@@ -436,8 +479,8 @@ impl Monitor {
 
 impl Drop for Monitor {
     fn drop(&mut self) {
-        let _ = self.filho.kill();
-        let _ = self.filho.wait();
+        self.parando.store(true, Ordering::SeqCst);
+        encerrar_com_prazo(&mut self.filho, PRAZO_SAIR_PW_DUMP);
         // Com o processo morto o pipe fecha e a leitura termina.
         if let Some(l) = self.leitor.take() {
             let _ = l.join();
@@ -453,7 +496,7 @@ fn reconciliar(
     pedidos: &mut Pedidos,
 ) -> Option<u32> {
     let no = grafo.achar_no(&sink.nome, &sink.pids)?;
-    let plano = grafo.planejar(selecao, sink.meu_pid, no);
+    let plano = grafo.planejar_sem_eco(selecao, sink.meu_pid, sink.meu_binario.as_deref(), no);
     for id in &plano.apagar {
         apagar_link(*id);
     }
@@ -473,6 +516,17 @@ struct AlvoSink {
     pids: [u32; 2],
     /// O nosso pid (o próprio processo nunca entra na captura: sem eco).
     meu_pid: u32,
+    /// O nosso binário como o PipeWire informa (`application.process.binary`): outra
+    /// instância do Bifrost fica fora do "tudo menos".
+    meu_binario: Option<String>,
+}
+
+/// O nome do nosso programa como o PipeWire põe em `application.process.binary` (o
+/// fim do `/proc/self/exe`, não o `argv[0]`: confirmado com `exec -a`).
+fn meu_binario() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let nome = exe.file_name()?.to_str()?.to_string();
+    (!nome.is_empty()).then_some(nome)
 }
 
 /// Laço da thread do grafo: aplica o que o `pw-dump` manda, refaz os links e, ao parar,
@@ -542,13 +596,20 @@ fn laco(
         }
 
         if mudou || pedidos.ha_espera() {
-            if let Some(no) = reconciliar(&grafo, &selecao, &sink, &mut pedidos) {
-                meu_no = Some(no);
-                if grafo.tem_entradas(no, &CANAIS_SINK) {
-                    if let Some(p) = pronto.take() {
-                        let _ = p.send(no);
+            // "Pronto" assim que o sink tem as duas entradas, antes dos links: cada link é
+            // um `pw-link` (~20 ms), e com muitos programas (centenas de portas) esperar
+            // todos estourava o prazo de quem abre a captura, que falhava sem som.
+            if pronto.is_some() {
+                if let Some(no) = grafo.achar_no(&sink.nome, &sink.pids) {
+                    if grafo.tem_entradas(no, &CANAIS_SINK) {
+                        if let Some(p) = pronto.take() {
+                            let _ = p.send(no);
+                        }
                     }
                 }
+            }
+            if let Some(no) = reconciliar(&grafo, &selecao, &sink, &mut pedidos) {
+                meu_no = Some(no);
             }
         }
     }
@@ -802,6 +863,7 @@ pub(crate) fn iniciar(modo: Modo, saida: flume::Sender<BlocoAudio>) -> Result<Co
                 nome: mistura.nome.clone(),
                 pids: [meu_pid, mistura.pid],
                 meu_pid,
+                meu_binario: meu_binario(),
             };
             let nome_sink = mistura.nome.clone();
             let erros_pw_cli = mistura.erros.clone();
@@ -851,7 +913,7 @@ pub(crate) fn iniciar(modo: Modo, saida: flume::Sender<BlocoAudio>) -> Result<Co
 
 /// Lista os nós `Stream/Output/Audio` (programas com saída de som aberta).
 pub(crate) fn listar_programas() -> Result<Vec<Programa>, Erro> {
-    let saida = rodar_ferramenta(PW_DUMP, &[], PRAZO_DUMP).map_err(Erro::PipeWire)?;
+    let saida = rodar_ferramenta(PW_DUMP, &["-N"], PRAZO_DUMP).map_err(Erro::PipeWire)?;
     let g = grafo::grafo_de(saida.as_slice()).map_err(Erro::PipeWire)?;
     Ok(g.programas())
 }
@@ -936,6 +998,142 @@ mod testes {
         let e = tocar_com_prazo(&p, Duration::from_secs(1)).unwrap_err();
         assert!(e.contains("PLAYING"), "{e}");
         assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    }
+
+    /// Um grafo grande para o `pw-dump` demorar a escrever: um `pw-cli` com 6 sinks de
+    /// 64 canais, `bifrost-teste-largo-{pid}-{rotulo}-{k}` (somem quando ele sai). `None`
+    /// sem PipeWire.
+    fn grafo_grande(rotulo: &str) -> Option<Child> {
+        if rodar_ferramenta(PW_CLI, &["info", "0"], PRAZO_LINK).is_err() {
+            eprintln!("sem PipeWire rodando: teste pulado");
+            return None;
+        }
+        let mut pw_cli = comando(PW_CLI)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let canais: Vec<String> = (0..64).map(|i| format!("AUX{i}")).collect();
+        let canais = canais.join(" ");
+        if let Some(e) = pw_cli.stdin.as_mut() {
+            for k in 0..6 {
+                let _ = writeln!(
+                    e,
+                    "create-node adapter {{ factory.name=support.null-audio-sink \
+                     node.name=bifrost-teste-largo-{}-{rotulo}-{k} media.class=Audio/Sink \
+                     audio.position=[{canais}] object.linger=false priority.session=-100 }}",
+                    std::process::id()
+                );
+            }
+            let _ = e.flush();
+        }
+        std::thread::sleep(Duration::from_millis(800));
+        Some(pw_cli)
+    }
+
+    /// Para um `pw-dump -m` assim que ele começou a escrever o despejo inicial e devolve
+    /// o resultado da leitura de tudo que ele escreveu.
+    fn parar_no_meio(parar: impl FnOnce(&mut Child)) -> Result<usize, String> {
+        let mut filho = comando(PW_DUMP)
+            .args(["-m", "-N"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut saida = filho.stdout.take().unwrap();
+        let (tx, rx) = flume::bounded::<()>(1);
+        let leitor = std::thread::spawn(move || {
+            let mut tudo = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut avisou = false;
+            while let Ok(n) = saida.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                tudo.extend_from_slice(&buf[..n]);
+                if !avisou && tudo.len() >= 8192 {
+                    avisou = true;
+                    let _ = tx.send(());
+                }
+            }
+            tudo
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("o pw-dump não escreveu nada");
+        parar(&mut filho);
+        let tudo = leitor.join().unwrap();
+        let mut lotes = 0;
+        grafo::ler_lotes(tudo.as_slice(), |_| {
+            lotes += 1;
+            true
+        })?;
+        Ok(lotes)
+    }
+
+    /// O aviso dos logs (`JSON do pw-dump: EOF while parsing a value at line N column
+    /// 0` ao parar a transmissão): o `pw-dump -m` morto com SIGKILL no meio de um
+    /// despejo deixa o JSON cortado. Parado com SIGTERM, ele termina o array e sai.
+    #[test]
+    fn pw_dump_parado_com_sigterm_nao_corta_o_json() {
+        let Some(mut pw_cli) = grafo_grande("sigterm") else {
+            return;
+        };
+        // Controle: o jeito antigo (SIGKILL) corta.
+        let antigo = parar_no_meio(|f| {
+            let _ = f.kill();
+            let _ = f.wait();
+        });
+        // O novo: SIGTERM e espera.
+        let novo: Vec<_> = (0..5)
+            .map(|_| parar_no_meio(|f| encerrar_com_prazo(f, PRAZO_SAIR_PW_DUMP)))
+            .collect();
+        let stdin = pw_cli.stdin.take();
+        encerrar_pw_cli(&mut pw_cli, stdin);
+        let e = antigo.expect_err("o SIGKILL no meio do despejo devia cortar o JSON");
+        assert!(e.contains("EOF while parsing"), "{e}");
+        for r in novo {
+            assert!(r.expect("JSON cortado depois do SIGTERM") >= 1);
+        }
+    }
+
+    /// A listagem (`pw-dump` sem `-m`) com um grafo do tamanho do da máquina do dono
+    /// (mais de 50 mil linhas) chega inteira, sem corte, e rápido: o `rodar_ferramenta`
+    /// lê a saída em paralelo, então o pipe cheio não trava nem corta o `pw-dump`.
+    #[test]
+    fn listagem_com_grafo_grande_vem_inteira() {
+        let Some(mut pw_cli) = grafo_grande("lista") else {
+            return;
+        };
+        let t = Instant::now();
+        let saida = rodar_ferramenta(PW_DUMP, &["-N"], PRAZO_DUMP);
+        let gasto = t.elapsed();
+        let programas = listar_programas();
+        let stdin = pw_cli.stdin.take();
+        encerrar_pw_cli(&mut pw_cli, stdin);
+        let saida = saida.expect("pw-dump");
+        let linhas = saida.iter().filter(|b| **b == b'\n').count();
+        assert!(
+            linhas > 50_000,
+            "só {linhas} linhas: o grafo de teste não ficou grande"
+        );
+        let g = grafo::grafo_de(saida.as_slice()).expect("JSON cortado");
+        let prefixo = format!("bifrost-teste-largo-{}-lista-", std::process::id());
+        let largos = g
+            .nos
+            .values()
+            .filter(|n| n.nome_no.starts_with(&prefixo))
+            .count();
+        assert_eq!(largos, 6, "{linhas} linhas");
+        assert!(programas.is_ok(), "{programas:?}");
+        assert!(
+            gasto < Duration::from_secs(3),
+            "{linhas} linhas em {gasto:?}"
+        );
+        eprintln!(
+            "pw-dump: {linhas} linhas, {} bytes em {gasto:?}",
+            saida.len()
+        );
     }
 
     #[test]

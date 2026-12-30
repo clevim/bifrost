@@ -77,6 +77,8 @@ pub(crate) struct Grafo {
     pub links: HashMap<u32, Link>,
     /// Cliente -> pid (`application.process.id`, ou `pipewire.sec.pid` se faltar).
     pub clientes: HashMap<u32, u32>,
+    /// Cliente -> `application.process.binary` (streams nativos só trazem no cliente).
+    pub binarios: HashMap<u32, String>,
 }
 
 /// Valor de propriedade como texto (o `pw-dump` escreve números e booleanos sem aspas).
@@ -155,12 +157,24 @@ impl Grafo {
         self.portas.remove(&id);
         self.links.remove(&id);
         self.clientes.remove(&id);
+        self.binarios.remove(&id);
     }
 
     /// Pid de quem é dono do nó: o do próprio nó ou, se faltar, o do cliente.
     pub fn pid_do_no(&self, n: &No) -> Option<u32> {
         n.pid
             .or_else(|| n.cliente.and_then(|c| self.clientes.get(&c).copied()))
+    }
+
+    /// O binário do programa do nó: o do nó ou, se ele não traz, o do cliente.
+    fn binario_do_no<'a>(&'a self, n: &'a No) -> Option<&'a str> {
+        n.programa
+            .as_ref()
+            .and_then(|p| p.binario.as_deref())
+            .or_else(|| {
+                n.cliente
+                    .and_then(|c| self.binarios.get(&c).map(String::as_str))
+            })
     }
 
     /// O programa do nó, com o pid resolvido pelo cliente quando o nó não traz.
@@ -230,6 +244,14 @@ impl Grafo {
                 }
             }
             Some(TIPO_CLIENTE) => {
+                match prop(props, "application.process.binary") {
+                    Some(b) => {
+                        self.binarios.insert(id, b);
+                    }
+                    None => {
+                        self.binarios.remove(&id);
+                    }
+                }
                 match prop_num(props, "application.process.id")
                     .or_else(|| prop_num(props, "pipewire.sec.pid"))
                 {
@@ -320,13 +342,34 @@ impl Grafo {
         v
     }
 
+    /// [`Self::planejar_sem_eco`] sem o binário (os testes do plano).
+    #[cfg(test)]
+    pub fn planejar(&self, selecao: &Selecao, meu_pid: u32, meu_no: u32) -> Plano {
+        self.planejar_sem_eco(selecao, meu_pid, None, meu_no)
+    }
+
     /// Compara o que existe com o que a seleção pede.
     ///
     /// Querido: cada porta de saída (não monitor) de um programa que entra na seleção,
     /// ligada à nossa porta de entrada do mesmo canal (mono vai para as duas). Todo link
     /// que chega no nosso nó e não é querido sai, mesmo que outro (ex.: o gerenciador de
     /// sessão) o tenha criado: assim nada além do escolhido entra na captura.
-    pub fn planejar(&self, selecao: &Selecao, meu_pid: u32, meu_no: u32) -> Plano {
+    ///
+    /// No modo "tudo menos" também ficam fora os programas com o mesmo binário que o
+    /// nosso (`meu_binario`): outra instância do Bifrost na mesma máquina toca o que
+    /// assiste, e capturar isso faria eco entre as duas (A transmite, B toca, A captura B
+    /// e transmite de novo...). Escolhido pelo nome (`So`), entra.
+    pub fn planejar_sem_eco(
+        &self,
+        selecao: &Selecao,
+        meu_pid: u32,
+        meu_binario: Option<&str>,
+        meu_no: u32,
+    ) -> Plano {
+        let outro_eu = |n: &No| {
+            matches!(selecao, Selecao::TudoMenos(_))
+                && meu_binario.is_some_and(|b| self.binario_do_no(n) == Some(b))
+        };
         let minhas: HashMap<&str, u32> = self
             .portas
             .iter()
@@ -339,10 +382,13 @@ impl Grafo {
             if !porta.saida || porta.monitor || porta.no == meu_no {
                 continue;
             }
-            let Some(prog) = self.nos.get(&porta.no).and_then(|n| self.programa_do_no(n)) else {
+            let Some(no) = self.nos.get(&porta.no) else {
                 continue;
             };
-            if !deve_capturar(selecao, &prog, meu_pid) {
+            let Some(prog) = self.programa_do_no(no) else {
+                continue;
+            };
+            if !deve_capturar(selecao, &prog, meu_pid) || outro_eu(no) {
                 continue;
             }
             for c in destinos(&porta.canal) {
@@ -541,6 +587,69 @@ mod testes {
         // Nem pedindo pelo nome o próprio processo entra.
         let plano = g.planejar(&Selecao::So(vec![Filtro::nome("bifrost")]), MEU_PID, MEU_NO);
         assert!(plano.criar.is_empty());
+    }
+
+    #[test]
+    fn outra_instancia_do_mesmo_binario_fica_fora_do_tudo_menos() {
+        let g = grafo();
+        let tudo = g.planejar(&Selecao::default(), MEU_PID, MEU_NO);
+        // Como se o Firefox (binário `firefox`) fosse outro Bifrost: sai do "tudo menos".
+        let sem = g.planejar_sem_eco(&Selecao::default(), MEU_PID, Some("firefox"), MEU_NO);
+        assert!(tudo.criar.contains(&(72, 102)));
+        assert!(!sem.criar.contains(&(72, 102)));
+        assert!(
+            sem.apagar.contains(&122),
+            "o link do Firefox que já existe sai"
+        );
+        // Escolhido pelo nome, entra.
+        let so = g.planejar_sem_eco(
+            &Selecao::So(vec![Filtro::nome("firefox")]),
+            MEU_PID,
+            Some("firefox"),
+            MEU_NO,
+        );
+        assert_eq!(
+            so.criar,
+            g.planejar(&Selecao::So(vec![Filtro::nome("firefox")]), MEU_PID, MEU_NO)
+                .criar
+        );
+    }
+
+    /// O caso real: o outro Bifrost toca o que assiste por um stream nativo
+    /// (`pipewiresink`), que só traz o binário no cliente.
+    #[test]
+    fn outra_instancia_pelo_binario_do_cliente() {
+        let lote: Vec<Value> = serde_json::from_str(
+            r#"[
+            {"id": 7, "type": "PipeWire:Interface:Client",
+             "info": {"props": {"application.process.id": 5555,
+               "application.process.binary": "bifrost-app"}}},
+            {"id": 60, "type": "PipeWire:Interface:Node",
+             "info": {"props": {"node.name": "bifrost-app", "client.id": 7,
+               "media.class": "Stream/Output/Audio"}}},
+            {"id": 61, "type": "PipeWire:Interface:Port",
+             "info": {"direction": "output", "props": {"node.id": 60, "audio.channel": "FL"}}},
+            {"id": 62, "type": "PipeWire:Interface:Node",
+             "info": {"props": {"node.name": "bifrost-mistura-4242-0",
+               "media.class": "Audio/Sink"}}},
+            {"id": 63, "type": "PipeWire:Interface:Port",
+             "info": {"direction": "input", "props": {"node.id": 62, "audio.channel": "FL"}}}
+            ]"#,
+        )
+        .unwrap();
+        let mut g = Grafo::default();
+        g.aplicar(&lote);
+        let sel = Selecao::default();
+        assert_eq!(g.planejar(&sel, 4242, 62).criar, vec![(61, 63)]);
+        assert!(g
+            .planejar_sem_eco(&sel, 4242, Some("bifrost-app"), 62)
+            .criar
+            .is_empty());
+        assert_eq!(
+            g.planejar_sem_eco(&sel, 4242, Some("outro-programa"), 62)
+                .criar,
+            vec![(61, 63)]
+        );
     }
 
     #[test]

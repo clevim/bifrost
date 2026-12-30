@@ -78,6 +78,7 @@ impl ClienteSinal {
     /// Manda uma mensagem.
     pub async fn enviar(&mut self, m: &DoCliente) -> Result<(), ErroSinal> {
         let t = serde_json::to_string(m)?;
+        log::trace!("ws → {} ({} bytes)", m.tipo(), t.len());
         self.ws.send(Message::Text(t.into())).await?;
         Ok(())
     }
@@ -90,7 +91,11 @@ impl ClienteSinal {
             match self.ws.next().await {
                 None => return Ok(None),
                 Some(Err(e)) => return Err(e.into()),
-                Some(Ok(Message::Text(t))) => return Ok(Some(serde_json::from_str(t.as_str())?)),
+                Some(Ok(Message::Text(t))) => {
+                    let m: DoServidor = serde_json::from_str(t.as_str())?;
+                    log::trace!("ws ← {} ({} bytes)", m.tipo(), t.len());
+                    return Ok(Some(m));
+                }
                 Some(Ok(Message::Close(_))) => return Ok(None),
                 Some(Ok(_)) => continue,
             }

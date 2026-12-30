@@ -100,7 +100,7 @@ enum Comando {
     Sair,
 }
 
-/// Emissor rodando. Soltar = abortar (sem `sair` educado); prefira [`Emissor::sair`].
+/// Emissor rodando. Soltar = sair educadamente em segundo plano; [`Emissor::sair`] espera a saída.
 pub struct Emissor {
     cmd: mpsc::UnboundedSender<Comando>,
     eventos: flume::Receiver<EventoEmissor>,
@@ -129,21 +129,17 @@ impl Emissor {
     pub async fn sair(mut self) {
         let _ = self.cmd.send(Comando::Sair);
         if let Some(t) = self.tarefa.take() {
-            let abortar = t.abort_handle();
-            if tokio::time::timeout(Duration::from_secs(3), t)
-                .await
-                .is_err()
-            {
-                abortar.abort();
-            }
+            crate::esperar_ou_abortar(t).await;
         }
     }
 }
 
 impl Drop for Emissor {
+    /// Soltar sem [`Self::sair`] também sai educadamente, em segundo plano (até 3 s).
     fn drop(&mut self) {
         if let Some(t) = self.tarefa.take() {
-            t.abort();
+            let _ = self.cmd.send(Comando::Sair);
+            crate::soltar_tarefa(t);
         }
     }
 }
@@ -374,9 +370,8 @@ async fn sessao(
             }
             c = cmd.recv() => match c {
                 Some(Comando::Sair) | None => {
-                    let _ = ws.enviar(&DoCliente::Sair).await;
-                    ws.fechar().await;
-                    break Fim::Sair;
+                    crate::sair_educado(ws).await;
+                    return (Fim::Sair, true);
                 }
             },
         }

@@ -105,6 +105,44 @@ pub enum DoServidor {
     },
 }
 
+impl DoCliente {
+    /// Nome do tipo (o campo `t` do JSON), para log sem o conteúdo (o `entrar` leva o
+    /// convite).
+    pub fn tipo(&self) -> &'static str {
+        match self {
+            DoCliente::Entrar { .. } => "entrar",
+            DoCliente::Sdp { .. } => "sdp",
+            DoCliente::Candidato { .. } => "candidato",
+            DoCliente::PedirChave => "pedir_chave",
+            DoCliente::Estatistica { .. } => "estatistica",
+            DoCliente::Sair => "sair",
+            DoCliente::Ping => "ping",
+            DoCliente::PedirChaveDe { .. } => "pedir_chave_de",
+        }
+    }
+}
+
+impl DoServidor {
+    /// Nome do tipo (o campo `t` do JSON), para log sem o conteúdo.
+    pub fn tipo(&self) -> &'static str {
+        match self {
+            DoServidor::Bemvindo { .. } => "bemvindo",
+            DoServidor::Recusado { .. } => "recusado",
+            DoServidor::Entrou { .. } => "entrou",
+            DoServidor::Saiu { .. } => "saiu",
+            DoServidor::Rota { .. } => "rota",
+            DoServidor::Filhos { .. } => "filhos",
+            DoServidor::Sdp { .. } => "sdp",
+            DoServidor::Candidato { .. } => "candidato",
+            DoServidor::PedirChave { .. } => "pedir_chave",
+            DoServidor::Pong => "pong",
+            DoServidor::NoAr { .. } => "no_ar",
+            DoServidor::ForaDoAr { .. } => "fora_do_ar",
+            DoServidor::RotaDe { .. } => "rota_de",
+        }
+    }
+}
+
 #[cfg(test)]
 mod testes {
     use super::*;
@@ -144,5 +182,41 @@ mod testes {
         // O antigo continua igual.
         let c: DoCliente = serde_json::from_str(r#"{"t":"pedir_chave"}"#).unwrap();
         assert_eq!(c, DoCliente::PedirChave);
+    }
+
+    #[test]
+    fn tipo_bate_com_o_json() {
+        let c = [
+            DoCliente::Sair,
+            DoCliente::Ping,
+            DoCliente::PedirChave,
+            DoCliente::PedirChaveDe { emissor: 1 },
+            DoCliente::Sdp { para: None, sdp: String::new() },
+            DoCliente::Candidato { para: Some(1), candidato: String::new() },
+            DoCliente::Estatistica { perda_pct: 0.0, rtt_ms: 0, recebido_kbps: 0 },
+        ];
+        for m in c {
+            let v: serde_json::Value = serde_json::to_value(&m).unwrap();
+            assert_eq!(v["t"], m.tipo());
+        }
+        let s = [
+            DoServidor::Pong,
+            DoServidor::Saiu { quem: 1 },
+            DoServidor::ForaDoAr { emissor: 1 },
+            DoServidor::NoAr { emissor: 1, nome: String::new() },
+            DoServidor::Filhos { filhos: vec![] },
+            DoServidor::PedirChave { de: 1 },
+            DoServidor::Recusado { motivo: String::new() },
+            DoServidor::Bemvindo { voce: 1, stun: vec![] },
+            DoServidor::Rota { rota: Rota::Direto, reserva: None },
+            DoServidor::RotaDe { emissor: 1, rota: Rota::Direto, reserva: None },
+            DoServidor::Sdp { de: None, sdp: String::new() },
+            DoServidor::Candidato { de: None, candidato: String::new() },
+            DoServidor::Entrou { quem: 1, nome: String::new(), papel: Papel::Emissor },
+        ];
+        for m in s {
+            let v: serde_json::Value = serde_json::to_value(&m).unwrap();
+            assert_eq!(v["t"], m.tipo());
+        }
     }
 }

@@ -414,3 +414,176 @@ fn varias_capturas_seguidas_nao_deixam_nada() {
     }
     conferir_limpeza();
 }
+
+/// Muitos "programas" num processo só: `n` ramos `audiotestsrc ! pipewiresink` estéreo,
+/// cada um com o próprio `application.name` (`{prefixo}-{i}`).
+struct Muitos {
+    filho: Child,
+}
+
+impl Muitos {
+    fn novo(prefixo: &str, n: usize) -> Self {
+        let mut args: Vec<String> = vec!["-q".into()];
+        for i in 0..n {
+            args.extend(
+                [
+                    "audiotestsrc",
+                    "is-live=true",
+                    "volume=0.05",
+                    "!",
+                    "audio/x-raw,channels=2",
+                    "!",
+                    "pipewiresink",
+                ]
+                .map(String::from),
+            );
+            args.push(format!(
+                "stream-properties=props,application.name={prefixo}-{i},media.name=teste"
+            ));
+        }
+        let filho = Command::new("gst-launch-1.0")
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("gst-launch-1.0");
+        let fim = Instant::now() + Duration::from_secs(10);
+        loop {
+            let d = pw_dump();
+            let nos = d
+                .iter()
+                .filter(|o| {
+                    eh_no(o) && texto(o, "application.name").is_some_and(|a| a.starts_with(prefixo))
+                })
+                .count();
+            if nos == n {
+                break;
+            }
+            assert!(Instant::now() < fim, "só {nos} de {n} programas apareceram");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        Self { filho }
+    }
+}
+
+impl Drop for Muitos {
+    fn drop(&mut self) {
+        let _ = self.filho.kill();
+        let _ = self.filho.wait();
+    }
+}
+
+/// Links que chegam no nosso sink vindos de programas cujo nome começa com `prefixo`.
+fn links_com_prefixo(dump: &[Value], prefixo: &str) -> usize {
+    let Some(sink) = nosso_sink(dump) else {
+        return 0;
+    };
+    let progs: Vec<u64> = dump
+        .iter()
+        .filter(|o| {
+            eh_no(o) && texto(o, "application.name").is_some_and(|a| a.starts_with(prefixo))
+        })
+        .map(id)
+        .collect();
+    dump.iter()
+        .filter(|o| o.get("type").and_then(Value::as_str) == Some("PipeWire:Interface:Link"))
+        .filter(|o| {
+            let info = &o["info"];
+            info["input-node-id"].as_u64() == Some(sink)
+                && info["output-node-id"]
+                    .as_u64()
+                    .is_some_and(|n| progs.contains(&n))
+        })
+        .count()
+}
+
+/// Com muitos programas a abertura não espera os links (um `pw-link` por link, ~20 ms
+/// cada): antes, 80 programas estéreo (160 links) levavam ~3,5 s para abrir, e com mais
+/// programas estourava o prazo de 5 s e a transmissão saía sem som.
+#[test]
+fn muitos_programas_abrem_rapido_e_todos_entram() {
+    let _v = travar();
+    if !ha_pipewire() {
+        return;
+    }
+    let prefixo = format!("tocador-teste-{}-muitos", std::process::id());
+    let _m = Muitos::novo(&prefixo, 80);
+    let t0 = Instant::now();
+    let c = CapturaAudio::programas(Selecao::So(vec![Filtro::nome(&prefixo)])).expect("captura");
+    let aberta = t0.elapsed();
+    eprintln!("aberta em {aberta:?}");
+    assert!(aberta < Duration::from_secs(2), "abrir levou {aberta:?}");
+    // Os links vêm logo depois, com a captura já andando.
+    let fim = Instant::now() + Duration::from_secs(15);
+    loop {
+        let n = links_com_prefixo(&pw_dump(), &prefixo);
+        if n == 160 {
+            break;
+        }
+        assert!(Instant::now() < fim, "só {n} de 160 links");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let (n, pe, pd, _) = colher(&c, Duration::from_millis(500), false);
+    assert!(
+        n > 20 && pe > 0.01 && pd > 0.01,
+        "{n} blocos, picos {pe} {pd}"
+    );
+    drop(c);
+    conferir_limpeza();
+}
+
+/// O `pw-dump -m` da captura morre no meio (PipeWire reiniciando, ou morto de fora): a
+/// captura continua e, com o monitor novo, programas que abrem depois ainda entram.
+#[test]
+fn monitor_que_morre_nao_derruba_a_captura() {
+    let _v = travar();
+    if !ha_pipewire() {
+        return;
+    }
+    let gama = Tocador::novo("gama", 1);
+    let nome_delta = format!("tocador-teste-{}-delta", std::process::id());
+    let c = CapturaAudio::programas(Selecao::So(vec![
+        Filtro::nome(&gama.nome),
+        Filtro::nome(&nome_delta),
+    ]))
+    .expect("captura");
+    let (_, pe, _, som) = colher(&c, Duration::from_secs(3), true);
+    assert!(som.is_some() && pe > 0.1, "sem som antes: {pe}");
+
+    // Mata o pw-dump -m da captura (SIGKILL, sem aviso).
+    let dump: Vec<String> = filhos_pw()
+        .into_iter()
+        .filter(|f| f.starts_with("pw-dump"))
+        .collect();
+    assert_eq!(dump.len(), 1, "{dump:?}");
+    let pid = dump[0]
+        .trim_start_matches("pw-dump (")
+        .trim_end_matches(')')
+        .to_string();
+    assert!(Command::new("kill")
+        .args(["-9", &pid])
+        .status()
+        .unwrap()
+        .success());
+
+    // O som não para.
+    let (n, pe, pd, _) = colher(&c, Duration::from_millis(1500), false);
+    assert!(
+        n > 100 && pe > 0.1 && pd > 0.1,
+        "{n} blocos, picos {pe} {pd}"
+    );
+    // Um monitor novo sobe e o programa que abre agora entra.
+    let delta = Tocador::novo("delta", 2);
+    let fim = Instant::now() + Duration::from_secs(10);
+    while links_programa_sink(&pw_dump(), &delta.nome) != 2 {
+        assert!(
+            Instant::now() < fim,
+            "o delta não entrou depois do monitor novo"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(links_programa_sink(&pw_dump(), &gama.nome), 2);
+    drop(c);
+    conferir_limpeza();
+}

@@ -135,6 +135,40 @@ impl Conexao {
     }
 }
 
+/// Prazo para a saída educada (`sair` + Close) antes de abortar a tarefa.
+pub(crate) const PRAZO_SAIR: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Espera a tarefa terminar sozinha até [`PRAZO_SAIR`]; depois aborta.
+pub(crate) async fn esperar_ou_abortar(t: tokio::task::JoinHandle<()>) {
+    let abortar = t.abort_handle();
+    if tokio::time::timeout(PRAZO_SAIR, t).await.is_err() {
+        abortar.abort();
+    }
+}
+
+/// Soltar o `Emissor`/`Espectador` sem `sair().await`: o pedido de saída já foi
+/// mandado; a tarefa fecha o WebSocket educadamente em segundo plano (até
+/// [`PRAZO_SAIR`], depois aborta). Sem runtime (ele está caindo), aborta na hora.
+///
+/// Abortar direto fechava o TCP sem o Close do WebSocket, e o servidor via um cliente
+/// que sumiu.
+pub(crate) fn soltar_tarefa(t: tokio::task::JoinHandle<()>) {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) => drop(h.spawn(esperar_ou_abortar(t))),
+        Err(_) => t.abort(),
+    }
+}
+
+/// `sair` + Close com prazo: um servidor que não lê (TCP entupido) não segura a saída.
+pub(crate) async fn sair_educado(ws: cliente::ClienteSinal) {
+    let _ = tokio::time::timeout(PRAZO_SAIR, async move {
+        let mut ws = ws;
+        let _ = ws.enviar(&bifrost_core::proto::DoCliente::Sair).await;
+        ws.fechar().await;
+    })
+    .await;
+}
+
 /// Instala o provedor de cripto do rustls (aws-lc-rs) uma vez por processo.
 pub(crate) fn instalar_cripto() {
     static UMA_VEZ: std::sync::Once = std::sync::Once::new();
