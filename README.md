@@ -13,7 +13,8 @@ O Bifrost atual (Node, em `/DATA/heimdal`, frost.clevs.dev.br) continua no ar e 
 | `bifrost-server` | salas, convites, login pelo Cloudflare Access, sinalização e repasse (str0m) |
 | `bifrost-capture` | tela e câmera (portal + PipeWire no Linux, WGC no Windows) |
 | `bifrost-audio` | áudio do sistema e por programa (PipeWire / WASAPI de processo) |
-| `bifrost-media` | codificação por hardware (GStreamer VA-API/NVENC/QSV, Media Foundation) e envio por str0m |
+| `bifrost-media` | codificação por hardware (GStreamer VA-API/NVENC/QSV, Media Foundation) e envio por str0m (`Transmissor`: N espectadores P2P) |
+| `bifrost-sinal` | lado do app na sinalização: API das salas, WebSocket e o `Emissor` que liga o servidor ao `Transmissor` |
 | `bifrost-fx` | partículas reativas ao mouse na GPU (wgpu) |
 | `bifrost-app` | o app (iced + wgpu) |
 | `bifrost-prova` | provas de risco da etapa 0 |

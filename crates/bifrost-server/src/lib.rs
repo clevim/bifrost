@@ -8,6 +8,7 @@
 //! - [`stun`]: cliente STUN mínimo (RFC 5389) para o repasse descobrir o endereço público.
 //! - [`limite`]: balde de fichas para limitar a taxa de mensagens por conexão.
 //! - [`config`]: configuração por variáveis de ambiente.
+//! - [`web`]: a página de quem assiste (`web/` do repositório), embutida no binário.
 
 pub mod access;
 pub mod config;
@@ -17,3 +18,4 @@ pub mod repasse;
 pub mod rotas;
 pub mod sinal;
 pub mod stun;
+pub mod web;

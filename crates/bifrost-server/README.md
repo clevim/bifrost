@@ -21,6 +21,8 @@ Cloudflare Access:
 | `DELETE /api/salas/{sala}` | sim, dono | encerra a sala, derruba todos e invalida os convites |
 | `GET /ws` | opcional | WebSocket de sinalização (espectadores entram só com convite) |
 | `GET /emissor/ws` | sim | o mesmo WebSocket, num caminho protegido pelo Access |
+| `GET /` e `GET /sala/{sala}` | não | página de quem assiste (`web/` do repositório, embutida no binário) |
+| `GET /web/{arquivo}` | não | CSS, JS e ícone da página |
 
 O emissor precisa de **convite de emissor + login do Access + ser o dono da sala**.
 Espectador precisa só do convite de espectador. As rotas `/api` exigem
@@ -31,14 +33,68 @@ o cookie do Access).
 
 - Aplicação do Access no hostname do Bifrost v2, com política "Allow" só para você,
   cobrindo `/api/*` e `/emissor/*`.
-- Política "Bypass" para `/ws`, `/saude` e a página `web/` (quem assiste não tem
-  conta no Access; entra só com o convite).
+- Política "Bypass" para `/ws`, `/saude`, `/`, `/sala/*` e `/web/*` (quem assiste
+  não tem conta no Access; entra só com o convite).
 - O app nativo (emissor) passa pelo Access com um *service token*
   (`CF-Access-Client-Id` / `CF-Access-Client-Secret`) ou com o token do
   `cloudflared access login`. O Access entrega à origem o header
   `Cf-Access-Jwt-Assertion`, que o servidor confere (RS256, `aud`, `iss`, `exp`)
   contra `https://<time>.cloudflareaccess.com/cdn-cgi/access/certs`.
 - Se o servidor receber o header e ele for inválido, recusa (401) mesmo em `/ws`.
+
+## Fluxo completo (app emissor → navegador)
+
+Peças: `bifrost-sinal` (lado do app: `Api`, `Emissor`, `ClienteSinal`) e
+`bifrost_media::Transmissor` (mídia P2P com str0m). Tudo abaixo está coberto pelo
+teste `crates/bifrost-sinal/tests/ponta_a_ponta.rs`.
+
+1. **Criar a sala** (app, com login do Access): `POST /api/salas` com corpo `{}` e
+   `Content-Type: application/json` → `{"sala", "convite_emissor",
+   "convite_espectador", "expira"}`. No app: `Api::criar_sala()`.
+2. **Convites** extras (outra validade, mais tarde): `POST /api/salas/{sala}/convites`
+   com `{"papel":"espectador","validade_s":3600}` → `{"convite","expira"}`
+   (`Api::gerar_convite`). A validade é limitada a 7 dias; `DELETE /api/salas/{sala}`
+   (`Api::encerrar_sala`) derruba todos e invalida todos os convites da sala.
+3. **Emissor entra**: WebSocket em `/emissor/ws` (passa pelo Access), manda
+   `{"t":"entrar","papel":"emissor","convite":<convite_emissor>,...}` e recebe
+   `bemvindo` (com a lista de STUN). O servidor manda `entrou` de quem já está e
+   `filhos` (espectadores que recebem direto). No app: `Emissor::iniciar(cfg,
+   transmissor)`; ele reconecta sozinho.
+4. **Link de quem assiste**: `https://<host>/sala/{sala}#c=<convite_espectador>`
+   (`Api::link_espectador`). O convite vai no fragmento (`#`), que o navegador não
+   manda ao servidor (não aparece em log do túnel). A página também aceita `?c=` e,
+   na tela inicial (`/`), o convite ou o link colado. Ela tira o convite da barra de
+   endereço e guarda só na aba (`sessionStorage`).
+5. **Espectador abre o link**: a página pede o nome, conecta em `/ws`, manda
+   `entrar` (papel `espectador`) e recebe `bemvindo`, `entrou` (o emissor) e `rota`.
+6. **Rota `direto`** (os 4 primeiros, regra provisória do `PlanejadorSimples`): a
+   página cria o `RTCPeerConnection` (vídeo + 2 áudios, `recvonly`, Opus estéreo) e
+   manda `{"t":"sdp","para":<id do emissor>,"sdp":<offer>}`; os candidatos vão em
+   `{"t":"candidato","para":<id do emissor>,...}` (trickle).
+7. **Emissor responde**: só para quem está em `filhos`. O `Transmissor` cria um
+   `Rtc` para o espectador e devolve o answer (candidatos host + srflx dentro do
+   SDP); o `Emissor` manda `{"t":"sdp","para":<id do espectador>,...}`. Se o
+   endereço público mudar depois, o candidato novo vai por `candidato`.
+8. **Mídia P2P**: ICE + DTLS direto entre o navegador e o app (UDP, sem TURN, sem
+   porta aberta: os dois lados mandam checagens e o NAT abre). O vídeo começa no
+   próximo quadro-chave (o emissor pede um quando o espectador conecta). A página
+   pede `pedir_chave` se ficar 3 s conectada sem quadro; o servidor repassa ao
+   emissor (no máximo um a cada 500 ms por espectador).
+9. **Saída**: `saiu` (ou o espectador deixar de ser filho) → o emissor tira o `Rtc`.
+   Se o emissor cair, os espectadores recebem `saiu` e refazem a oferta quando ele
+   voltar (`entrou`).
+
+Para testar no navegador da própria máquina:
+
+```sh
+cargo run -p bifrost-server -- --dev
+cargo run -p bifrost-sinal --example emissor   # imprime o link; abra no navegador
+```
+
+Espectadores com rota `repasse` (do 5º em diante) oferecem ao repasse
+(`"para": null`), mas o emissor ainda **não publica no repasse** (o `Emissor` só
+registra no log o `rota: repasse` que recebe): eles entram e ficam sem vídeo até isso
+existir. Rota `arvore` e `reserva` também não estão prontas.
 
 ## Protocolo do repasse
 
@@ -141,6 +197,15 @@ services:
 No túnel do cloudflared, aponte o hostname novo para `http://127.0.0.1:8091`. Nenhuma
 porta é aberta no roteador. Para a verificação de saúde, use o próprio cloudflared ou
 um `curl` de fora do container em `/saude` (a imagem distroless não tem shell).
+
+## Página de quem assiste (`web/`)
+
+HTML + CSS + JS puro, sem build e sem nada externo. Os arquivos ficam em `web/` na raiz
+e entram no binário com `include_bytes!` (o container não depende de arquivos). Vão com
+CSP restritiva (`default-src 'none'; script-src 'self'; style-src 'self'; connect-src
+'self'; ...`, nada inline), `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY` e
+`ETag` (o navegador revalida barato). Identidade visual: variáveis no bloco `:root` de
+`web/estilo.css` e a constante `CORES` em `web/particulas.js`.
 
 ## Limitações conhecidas
 

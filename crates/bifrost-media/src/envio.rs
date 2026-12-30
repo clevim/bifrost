@@ -22,11 +22,12 @@ use std::time::{Duration, Instant};
 use str0m::bwe::{Bitrate, BweKind};
 use str0m::change::SdpOffer;
 use str0m::format::{Codec, FormatParams};
-use str0m::media::{Frequency, MediaKind, MediaTime, Mid, Pt};
+use str0m::media::{Frequency, Pt};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
 
-use crate::{agora_ns, h264, ControleCodificador, Erro, QuadroCodificado, TipoMidia};
+use crate::faixas::{Faixas, Relogio};
+use crate::{agora_ns, ControleCodificador, Erro, QuadroCodificado};
 
 /// Configuração do envio.
 #[derive(Debug, Clone)]
@@ -75,54 +76,13 @@ pub fn rtc_config(bwe_inicial_kbps: Option<u32>) -> RtcConfig {
     cfg
 }
 
-/// Converte instante monotônico (ns) para `Instant`.
-fn instante(pts_ns: u64, agora_mono: u64, agora: Instant) -> Instant {
-    if pts_ns <= agora_mono {
-        agora
-            .checked_sub(Duration::from_nanos(agora_mono - pts_ns))
-            .unwrap_or(agora)
-    } else {
-        agora + Duration::from_nanos(pts_ns - agora_mono)
-    }
-}
-
 struct Cliente {
     id: usize,
     rtc: Rtc,
-    video: Option<Mid>,
-    audio: Option<Mid>,
-    microfone: Option<Mid>,
+    faixas: Faixas,
     conectado: bool,
-    /// Já mandou um quadro-chave para este cliente?
-    video_iniciado: bool,
-    pt_video: Option<Pt>,
-    pt_audio: Option<Pt>,
     estimativa: Option<Bitrate>,
     criado: Instant,
-}
-
-/// Escolhe o PT de H.264 que bate com o perfil do stream (66 = baseline, 77 = main,
-/// 100 = high); se nenhum bater, qualquer um com packetization-mode=1.
-fn escolher_pt_video(rtc: &mut Rtc, mid: Mid, perfil: Option<(u8, u8, u8)>) -> Option<Pt> {
-    let w = rtc.writer(mid)?;
-    let h264: Vec<_> = w
-        .payload_params()
-        .filter(|p| p.spec().codec == Codec::H264 && p.spec().format.packetization_mode == Some(1))
-        .collect();
-    let quer = perfil.map(|(p, _, _)| p);
-    h264.iter()
-        .find(|p| p.spec().format.profile_level_id.map(|id| (id >> 16) as u8) == quer)
-        .or(h264.first())
-        .map(|p| p.pt())
-}
-
-fn escolher_pt_audio(rtc: &mut Rtc, mid: Mid) -> Option<Pt> {
-    let w = rtc.writer(mid)?;
-    let pt = w
-        .payload_params()
-        .find(|p| p.spec().codec == Codec::Opus)
-        .map(|p| p.pt());
-    pt
 }
 
 enum Pedido {
@@ -227,13 +187,8 @@ fn aceitar_offer(
     let cliente = Cliente {
         id,
         rtc,
-        video: None,
-        audio: None,
-        microfone: None,
+        faixas: Faixas::default(),
         conectado: false,
-        video_iniciado: false,
-        pt_video: None,
-        pt_audio: None,
         estimativa: None,
         criado: Instant::now(),
     };
@@ -254,11 +209,8 @@ fn laco(
     let mut clientes: Vec<Cliente> = Vec::new();
     let mut proximo_id = 0usize;
     let mut buf = vec![0u8; 2000];
-    let mut perfil_video: Option<(u8, u8, u8)> = None;
     let mut ultimo_bitrate: Option<u32> = None;
-    // Base dos tempos RTP (primeiro quadro de cada tipo).
-    let mut base_video: Option<u64> = None;
-    let mut base_audio: Option<u64> = None;
+    let mut relogio = Relogio::default();
 
     while !parar.load(Ordering::Relaxed) {
         // 1. Offers novos.
@@ -276,63 +228,10 @@ fn laco(
         let agora = Instant::now();
         let agora_mono = agora_ns();
         while let Ok(q) = midia.try_recv() {
-            if q.tipo == TipoMidia::Video && q.chave && perfil_video.is_none() {
-                perfil_video = h264::perfil(&q.dados);
-            }
-            let base = match q.tipo {
-                TipoMidia::Video => *base_video.get_or_insert(q.pts_ns),
-                _ => *base_audio.get_or_insert(q.pts_ns),
-            };
-            let rel = q.pts_ns.saturating_sub(base);
-            let wallclock = instante(q.pts_ns, agora_mono, agora);
+            let t = relogio.tempos(&q, agora, agora_mono);
             for c in clientes.iter_mut().filter(|c| c.conectado) {
-                let (mid, pt, rtp) = match q.tipo {
-                    TipoMidia::Video => {
-                        if !c.video_iniciado {
-                            if !q.chave {
-                                continue;
-                            }
-                            c.video_iniciado = true;
-                        }
-                        if c.pt_video.is_none() {
-                            if let Some(m) = c.video {
-                                c.pt_video = escolher_pt_video(&mut c.rtc, m, perfil_video);
-                            }
-                        }
-                        (
-                            c.video,
-                            c.pt_video,
-                            MediaTime::from_90khz(rel * 9 / 100_000),
-                        )
-                    }
-                    TipoMidia::Audio | TipoMidia::Microfone => {
-                        let mid = if q.tipo == TipoMidia::Audio {
-                            c.audio
-                        } else {
-                            c.microfone
-                        };
-                        let pt = match (c.pt_audio, mid) {
-                            (Some(p), _) => Some(p),
-                            (None, Some(m)) => {
-                                c.pt_audio = escolher_pt_audio(&mut c.rtc, m);
-                                c.pt_audio
-                            }
-                            _ => None,
-                        };
-                        (
-                            mid,
-                            pt,
-                            MediaTime::new(rel * 48 / 1_000_000, Frequency::FORTY_EIGHT_KHZ),
-                        )
-                    }
-                };
-                let (Some(mid), Some(pt)) = (mid, pt) else {
-                    continue;
-                };
-                if let Some(w) = c.rtc.writer(mid) {
-                    if let Err(e) = w.write(pt, wallclock, rtp, q.dados.clone()) {
-                        log::debug!("cliente {}: write falhou: {e}", c.id);
-                    }
+                if let Err(e) = c.faixas.escrever(&mut c.rtc, &q, t, relogio.perfil_video) {
+                    log::debug!("cliente {}: write falhou: {e}", c.id);
                 }
             }
         }
@@ -371,12 +270,7 @@ fn laco(
                             log::info!("cliente {} desconectou", c.id);
                             c.rtc.disconnect();
                         }
-                        Event::MediaAdded(m) => match m.kind {
-                            MediaKind::Video if c.video.is_none() => c.video = Some(m.mid),
-                            MediaKind::Audio if c.audio.is_none() => c.audio = Some(m.mid),
-                            MediaKind::Audio if c.microfone.is_none() => c.microfone = Some(m.mid),
-                            _ => {}
-                        },
+                        Event::MediaAdded(m) => c.faixas.midia_adicionada(m.kind, m.mid),
                         Event::KeyframeRequest(_) => pedir_chave = true,
                         Event::EgressBitrateEstimate(BweKind::Twcc { estimate, .. }) => {
                             c.estimativa = Some(estimate);

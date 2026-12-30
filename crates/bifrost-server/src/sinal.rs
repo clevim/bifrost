@@ -7,6 +7,7 @@
 //! - `DELETE /api/salas/{sala}` (login, dono): encerra a sala (invalida os convites).
 //! - `GET /ws`: WebSocket com `DoCliente`/`DoServidor` (espectadores; bypass no Access).
 //! - `GET /emissor/ws`: o mesmo WebSocket, num caminho protegido pelo Access.
+//! - `GET /`, `GET /sala/{id}`, `GET /web/*`: a página de quem assiste ([`crate::web`]).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -246,6 +247,7 @@ impl Estado {
             // bypass para espectadores); é por aqui que o emissor chega com o JWT.
             .route("/emissor/ws", get(ws))
             .merge(api)
+            .merge(crate::web::rotas())
             .with_state(self.clone())
     }
 

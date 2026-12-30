@@ -1,0 +1,27 @@
+[package]
+name = "bifrost-sinal"
+description = "Cliente de sinalização do Bifrost (WebSocket do bifrost-server) ligado ao Transmissor do bifrost-media, e a API HTTP de salas"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bifrost-core.workspace = true
+bifrost-media.workspace = true
+tokio = { version = "1", features = ["rt", "macros", "net", "time", "sync"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+flume = "0.12"
+log = "0.4"
+thiserror = "2"
+
+[dev-dependencies]
+bifrost-server = { path = "../bifrost-server" }
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
+str0m = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
+env_logger = "0.11"

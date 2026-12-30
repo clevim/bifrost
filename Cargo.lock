@@ -418,6 +418,7 @@ version = "0.1.0"
 name = "bifrost-audio"
 version = "0.1.0"
 dependencies = [
+ "env_logger",
  "flume",
  "gstreamer",
  "gstreamer-app",
@@ -473,6 +474,7 @@ name = "bifrost-media"
 version = "0.1.0"
 dependencies = [
  "bifrost-audio",
+ "bifrost-core",
  "env_logger",
  "flume",
  "glib",
@@ -494,6 +496,8 @@ dependencies = [
  "bifrost-media",
  "env_logger",
  "flume",
+ "gstreamer",
+ "gstreamer-app",
  "log",
  "serde_json",
  "str0m",
@@ -523,6 +527,28 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "bifrost-sinal"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bifrost-core",
+ "bifrost-media",
+ "bifrost-server",
+ "env_logger",
+ "flume",
+ "futures-util",
+ "log",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "str0m",
+ "thiserror 2.0.27",
+ "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]
@@ -4538,8 +4564,12 @@ checksum = "8f72a05e828585856dacd553fba484c242c46e391fb0e58917c942ee9202915c"
 dependencies = [
  "futures-util",
  "log",
+ "rustls",
+ "rustls-pki-types",
  "tokio",
+ "tokio-rustls",
  "tungstenite",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -4725,6 +4755,8 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.9.5",
+ "rustls",
+ "rustls-pki-types",
  "sha1",
  "thiserror 2.0.27",
 ]
@@ -5075,6 +5107,24 @@ name = "webpki-root-certs"
 version = "1.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "293198dcebfb821155b5092ab94b5a82ff180eddd7241df3bd6e66a4ffd1a585"
+dependencies = [
+ "rustls-pki-types",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "0.26.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "521bc38abb08001b01866da9f51eb7c5d647a19260e00054a8c7fd5f9e57f7a9"
+dependencies = [
+ "webpki-roots 1.0.12",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
 dependencies = [
  "rustls-pki-types",
 ]

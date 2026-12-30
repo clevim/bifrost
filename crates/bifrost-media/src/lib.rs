@@ -4,7 +4,12 @@
 //!   NVENC, QSV) com `x264enc` de reserva, configurado para baixa latência.
 //! - [`pipeline`]: a pipeline GStreamer (tela/câmera/teste → H.264; áudio → Opus 10 ms
 //!   com FEC) que entrega [`QuadroCodificado`]s com carimbo monotônico.
-//! - [`envio`]: o envio WebRTC com `str0m` para navegadores (offer → answer, laço UDP).
+//! - [`envio`]: o envio WebRTC com `str0m` para navegadores (offer → answer, laço UDP)
+//!   da prova 1 (página local com POST do SDP).
+//! - [`transmissor`]: o caminho real: N espectadores identificados pelo `PeerId` do
+//!   `bifrost-server`, oferta/candidatos pela sinalização, STUN (srflx), eventos e
+//!   estatísticas por espectador, bitrate pelo menor (TWCC).
+//! - [`stun`]: cliente STUN mínimo (Binding) usado pelo transmissor.
 //! - [`h264`] e [`opus`]: utilidades pequenas de bitstream (achar SPS/PPS/IDR, TOC).
 //!
 //! # Tela que só gasta quando muda
@@ -25,15 +30,19 @@
 
 pub mod codificador;
 pub mod envio;
+mod faixas;
 pub mod h264;
 pub mod opus;
 pub mod pipeline;
+pub mod stun;
+pub mod transmissor;
 
 use std::sync::Arc;
 
 pub use codificador::Codificador;
 pub use envio::{ConfigEnvio, ServidorWebRtc};
 pub use pipeline::{ConfigPipeline, FonteAudio, FonteVideo, Pipeline};
+pub use transmissor::{ConfigTransmissor, EstatisticaPeer, EventoTransmissor, PeerId, Transmissor};
 
 /// Qual faixa um quadro codificado carrega.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
