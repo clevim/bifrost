@@ -23,4 +23,12 @@ rustix = { version = "1", features = ["time"] }
 ashpd = { version = "0.14", default-features = false, features = ["tokio", "screencast", "camera"] }
 # Lista as câmeras do remote do portal (pipewiredeviceprovider); sem bindgen.
 gstreamer = "0.25"
+# Prazos e cancelamento dos pedidos ao portal (o ashpd já usa o tokio).
+tokio = { version = "1", features = ["time", "macros", "rt"] }
 pipewire = { version = "0.10", features = ["v0_3_65"], optional = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Portal falso em D-Bus para testar o fluxo do ScreenCast/Camera de ponta a ponta.
+zbus = { version = "6", default-features = false, features = ["tokio", "service", "proxy"] }
+tokio = { version = "1", features = ["time", "macros", "rt-multi-thread"] }
+env_logger = "0.11"

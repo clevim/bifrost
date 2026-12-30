@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use bifrost_audio::{BlocoAudio, CapturaAudio, Faixa, Filtro, Selecao};
 use bifrost_core::proto::{Papel as PapelProto, Rota};
+use bifrost_media::pipeline::RamoLocal;
 use bifrost_media::receptor::EventoReceptor;
 use bifrost_media::{
     ConfigPipeline, ConfigTransmissor, EventoTransmissor, FonteAudio, FonteVideo, Pipeline,
@@ -22,7 +23,7 @@ use tokio::sync::mpsc;
 
 use super::{
     Comando, Destino, Evento, EventoTile, EventoTransmissao, Fonte, Medidas, Papel,
-    PedidoTransmissao, PeerId, ProgramaSom, Recursos, SalaNova,
+    PedidoTransmissao, PeerId, ProgramaSom, Propria, Recursos, SalaNova,
 };
 use crate::config::{Conteudo, Qualidade};
 use crate::video::{Painel, QuadroTela};
@@ -118,8 +119,13 @@ pub async fn listar_programas() -> Result<Vec<ProgramaSom>, String> {
     Ok(lista)
 }
 
-pub fn rodar(d: Destino, cmd: mpsc::UnboundedReceiver<Comando>, tx: flume::Sender<Evento>) {
-    tokio::spawn(laco(d, cmd, tx));
+pub fn rodar(
+    d: Destino,
+    cmd: mpsc::UnboundedReceiver<Comando>,
+    tx: flume::Sender<Evento>,
+    propria: Arc<Propria>,
+) {
+    tokio::spawn(laco(d, cmd, tx, propria));
 }
 
 struct Tile {
@@ -148,10 +154,109 @@ fn iniciar_espectador(d: &Destino) -> Arc<Espectador> {
     }))
 }
 
+/// A transmissão (no máximo uma) e o pedido que espera a anterior terminar de encerrar.
+///
+/// A tarefa da transmissão é recolhida pelo próprio `select!` do laço ([`Vaga::terminou`])
+/// assim que acaba. Antes, ela só era recolhida no fim de uma volta do laço; como uma
+/// transmissão que acaba não gera nenhum evento da sala depois de encerrar, o identificador
+/// ficava lá, já terminado, e o próximo "Compartilhar" era ignorado em silêncio (`if
+/// transmissao.is_some() { continue }`): a interface ficava parada em "Abrindo…" sem a
+/// janela do portal aparecer.
+struct Vaga<P, C> {
+    atual: Option<(mpsc::UnboundedSender<C>, tokio::task::JoinHandle<()>)>,
+    pendente: Option<P>,
+}
+
+impl<P, C> Vaga<P, C> {
+    fn nova() -> Self {
+        Self {
+            atual: None,
+            pendente: None,
+        }
+    }
+
+    fn ocupada(&self) -> bool {
+        self.atual.is_some()
+    }
+
+    /// Um pedido novo. `Some(p)`: pode começar já. `None`: a anterior ainda está
+    /// encerrando; este começa assim que ela acabar.
+    fn pedir(&mut self, p: P) -> Option<P> {
+        if self.atual.as_ref().is_some_and(|(_, h)| h.is_finished()) {
+            self.atual = None;
+        }
+        if self.atual.is_some() {
+            self.pendente = Some(p);
+            None
+        } else {
+            Some(p)
+        }
+    }
+
+    fn ligar(&mut self, cmd: mpsc::UnboundedSender<C>, h: tokio::task::JoinHandle<()>) {
+        self.atual = Some((cmd, h));
+    }
+
+    /// Manda um comando à transmissão atual. `false` = não há nenhuma rodando.
+    fn enviar(&self, c: C) -> bool {
+        self.atual
+            .as_ref()
+            .is_some_and(|(cmd, h)| !h.is_finished() && cmd.send(c).is_ok())
+    }
+
+    /// Desiste do pedido que esperava. `true` = havia um.
+    fn cancelar_pendente(&mut self) -> bool {
+        self.pendente.take().is_some()
+    }
+
+    /// Espera a transmissão atual acabar (para sempre se não há nenhuma; use com a
+    /// condição `if vaga.ocupada()` no `select!`) e devolve o pedido que esperava.
+    /// Pode ser cancelada a qualquer momento (o `JoinHandle` fica).
+    async fn terminou(&mut self) -> Option<P> {
+        match &mut self.atual {
+            Some((_, h)) => {
+                if let Err(e) = h.await {
+                    log::error!("transmissão: a tarefa terminou com erro: {e}");
+                }
+                self.atual = None;
+                self.pendente.take()
+            }
+            None => std::future::pending().await,
+        }
+    }
+}
+
+fn comecar_transmissao(
+    p: PedidoTransmissao,
+    d: &Destino,
+    tx: &flume::Sender<Evento>,
+    propria: &Arc<Propria>,
+    vaga: &mut Vaga<PedidoTransmissao, CmdTx>,
+) {
+    let Some(convite) = d.convite_emissor.clone() else {
+        let _ = tx.send(Evento::Transmissao(EventoTransmissao::Erro(
+            "Este convite só deixa assistir.".into(),
+        )));
+        let _ = tx.send(Evento::Transmissao(EventoTransmissao::Parou));
+        return;
+    };
+    let (ctx, crx) = mpsc::unbounded_channel();
+    let h = tokio::spawn(transmitir(
+        p,
+        d.clone(),
+        convite,
+        tx.clone(),
+        crx,
+        propria.clone(),
+    ));
+    vaga.ligar(ctx, h);
+}
+
 async fn laco(
     mut d: Destino,
     mut cmd: mpsc::UnboundedReceiver<Comando>,
     tx: flume::Sender<Evento>,
+    propria: Arc<Propria>,
 ) {
     let mut esp = iniciar_espectador(&d);
     let mut eventos = esp.eventos();
@@ -159,7 +264,7 @@ async fn laco(
     // Tiles abertos e os que a pessoa quer (reabrem sozinhos depois de uma reconexão).
     let mut tiles: HashMap<PeerId, Tile> = HashMap::new();
     let mut desejados: HashMap<PeerId, Arc<Painel>> = HashMap::new();
-    let mut transmissao: Option<(mpsc::UnboundedSender<CmdTx>, tokio::task::JoinHandle<()>)> = None;
+    let mut vaga: Vaga<PedidoTransmissao, CmdTx> = Vaga::nova();
     let (tx_aberto, rx_aberto) = flume::unbounded::<(PeerId, Result<Tile, String>)>();
     let enviar = |e: Evento| {
         let _ = tx.send(e);
@@ -210,6 +315,13 @@ async fn laco(
                     }
                 }
             }
+            pendente = vaga.terminou(), if vaga.ocupada() => {
+                log::info!("transmissão: tarefa recolhida");
+                if let Some(p) = pendente {
+                    log::info!("transmissão: começando a que esperava a anterior encerrar");
+                    comecar_transmissao(p, &d, &tx, &propria, &mut vaga);
+                }
+            }
             c = cmd.recv() => {
                 let Some(c) = c else { break };
                 match c {
@@ -241,25 +353,29 @@ async fn laco(
                         }
                     }
                     Comando::Transmitir(p) => {
-                        if transmissao.is_some() { continue; }
-                        let Some(convite) = d.convite_emissor.clone() else {
-                            enviar(Evento::Transmissao(EventoTransmissao::Erro(
-                                "Este convite só deixa assistir.".into(),
-                            )));
-                            continue;
-                        };
-                        let (ctx, crx) = mpsc::unbounded_channel();
-                        let h = tokio::spawn(transmitir(p, d.clone(), convite, tx.clone(), crx));
-                        transmissao = Some((ctx, h));
+                        log::info!("transmissão: pedido ({:?}, {:?}, {:?})", p.fonte, p.conteudo, p.qualidade);
+                        match vaga.pedir(p) {
+                            Some(p) => comecar_transmissao(p, &d, &tx, &propria, &mut vaga),
+                            None => log::info!(
+                                "transmissão: a anterior ainda está encerrando; esta começa logo depois"
+                            ),
+                        }
                     }
                     Comando::PararTransmissao => {
-                        if let Some((c, _)) = &transmissao { let _ = c.send(CmdTx::Parar); }
+                        if vaga.cancelar_pendente() {
+                            log::info!("transmissão: pedido que esperava foi cancelado");
+                            enviar(Evento::Transmissao(EventoTransmissao::Parou));
+                        } else if !vaga.enviar(CmdTx::Parar) {
+                            // Nada rodando: a interface não pode ficar presa em "Parando…".
+                            log::info!("transmissão: parar sem nenhuma rodando");
+                            enviar(Evento::Transmissao(EventoTransmissao::Parou));
+                        }
                     }
                     Comando::Programas(l) => {
-                        if let Some((c, _)) = &transmissao { let _ = c.send(CmdTx::Programas(l)); }
+                        vaga.enviar(CmdTx::Programas(l));
                     }
                     Comando::Silenciar(m) => {
-                        if let Some((c, _)) = &transmissao { let _ = c.send(CmdTx::Silenciar(m)); }
+                        vaga.enviar(CmdTx::Silenciar(m));
                     }
                     Comando::Conteudo(_) | Comando::Qualidade(_) => {
                         // valem para a próxima transmissão (a pipeline não troca no meio)
@@ -267,13 +383,10 @@ async fn laco(
                 }
             }
         }
-        if transmissao.as_ref().is_some_and(|(_, h)| h.is_finished()) {
-            transmissao = None;
-        }
     }
 
     // saída: transmissão primeiro (avisa os espectadores), depois a sala
-    if let Some((c, h)) = transmissao.take() {
+    if let Some((c, h)) = vaga.atual.take() {
         let _ = c.send(CmdTx::Parar);
         let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
     }
@@ -476,23 +589,46 @@ async fn transmitir(
     convite: String,
     tx: flume::Sender<Evento>,
     mut cmd: mpsc::UnboundedReceiver<CmdTx>,
+    propria: Arc<Propria>,
 ) {
     let enviar = |e: EventoTransmissao| {
         let _ = tx.send(Evento::Transmissao(e));
     };
-    // Enquanto o portal espera a pessoa escolher a tela, "Cancelar" já vale.
-    let iniciada = tokio::select! {
-        r = iniciar_transmissao(&p, &d, convite, &tx, &enviar) => Some(r),
-        _ = esperar_parar(&mut cmd) => None,
-    };
-    match iniciada {
-        Some(Ok(mut t)) => {
-            t.rodar(&mut cmd, &tx, &enviar).await;
-            t.encerrar().await;
+    log::info!("transmissão: começando ({:?})", p.fonte);
+    // "Cancelar" vale desde já: o portal recebe o aviso e fecha a sessão (e a janela de
+    // escolha) antes de a tarefa acabar.
+    let (cancelar, cancelado) = tokio::sync::watch::channel(false);
+    let iniciar = iniciar_transmissao(&p, &d, convite, &tx, &enviar, cancelado, &propria);
+    let mut iniciar = std::pin::pin!(iniciar);
+    let mut pela_pessoa = false;
+    let r = tokio::select! {
+        r = &mut iniciar => r,
+        _ = esperar_parar(&mut cmd) => {
+            pela_pessoa = true;
+            log::info!("transmissão: cancelada antes de entrar no ar");
+            let _ = cancelar.send(true);
+            match tokio::time::timeout(Duration::from_secs(5), &mut iniciar).await {
+                Ok(r) => r,
+                Err(_) => Err("o cancelamento demorou mais de 5 s".into()),
+            }
         }
-        Some(Err(e)) => enviar(EventoTransmissao::Erro(e)),
-        None => {}
+    };
+    match r {
+        Ok(mut t) => {
+            if !pela_pessoa {
+                let motivo = t.rodar(&mut cmd, &enviar).await;
+                log::info!("transmissão: terminou ({motivo})");
+            }
+            t.encerrar(&propria).await;
+        }
+        Err(e) if pela_pessoa => log::info!("transmissão: cancelada ({e})"),
+        Err(e) => {
+            log::warn!("transmissão: não começou: {e}");
+            enviar(EventoTransmissao::Erro(e));
+        }
     }
+    propria.fechar();
+    log::info!("transmissão: encerrada");
     enviar(EventoTransmissao::Parou);
 }
 
@@ -506,6 +642,133 @@ async fn esperar_parar(cmd: &mut mpsc::UnboundedReceiver<CmdTx>) {
     }
 }
 
+/// Termina quando a pessoa cancela.
+async fn cancelado(mut rx: tokio::sync::watch::Receiver<bool>) {
+    if rx.wait_for(|c| *c).await.is_err() {
+        // Quem cancela sumiu: nunca vai cancelar.
+        std::future::pending::<()>().await;
+    }
+}
+
+/// O que pedir ao portal de tela: monitor ou janela, cursor no quadro e **sem guardar
+/// a escolha**. Com um restore token (`PersistMode` 2), o portal do KDE/GNOME libera a
+/// mesma tela de novo sem mostrar a janela de escolha, e a pessoa não tem como escolher
+/// outra coisa ao clicar em "Compartilhar" (o Discord pergunta toda vez). O token "tela"
+/// que a versão 0.2.0 guardava é apagado: ele dá acesso à tela sem perguntar.
+fn opcoes_tela() -> bifrost_capture::OpcoesTela {
+    bifrost_capture::apagar_token("tela");
+    bifrost_capture::OpcoesTela {
+        nome_token: None,
+        ..Default::default()
+    }
+}
+
+async fn subir_pipeline(
+    cfg: ConfigPipeline,
+) -> Result<(Pipeline, flume::Receiver<bifrost_media::QuadroCodificado>), String> {
+    tokio::task::spawn_blocking(move || Pipeline::iniciar(cfg))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("Não deu para codificar: {e}"))
+}
+
+/// O ramo do tile próprio passa pela GPU com este codificador (ver `ramo_local` na
+/// pipeline)?
+fn ramo_na_gpu(c: Option<bifrost_media::Codificador>) -> bool {
+    use bifrost_media::Codificador as C;
+    matches!(c, Some(C::VaH264 | C::VaH264Lp | C::VaapiH264))
+}
+
+/// Espera o primeiro quadro codificado (até 3 s). `Some(erro)` se a pipeline falhou antes.
+async fn primeiro_quadro_ou_erro(p: &Pipeline) -> Option<String> {
+    let fim = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < fim {
+        if let Some(e) = p.erro() {
+            return Some(e);
+        }
+        if p.estatisticas.quadros_video.load(Ordering::Relaxed) > 0 {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    p.erro()
+}
+
+/// Cópia da fonte de vídeo, para montar a pipeline de novo (o fd do PipeWire é duplicado).
+fn copiar_video(v: &FonteVideo) -> Option<FonteVideo> {
+    Some(match v {
+        FonteVideo::Teste {
+            largura,
+            altura,
+            fps,
+            padrao,
+        } => FonteVideo::Teste {
+            largura: *largura,
+            altura: *altura,
+            fps: *fps,
+            padrao: padrao.clone(),
+        },
+        FonteVideo::PipeWire { fd, no } => FonteVideo::PipeWire {
+            fd: fd.try_clone().ok()?,
+            no: *no,
+        },
+        FonteVideo::V4l2 { dispositivo } => FonteVideo::V4l2 {
+            dispositivo: dispositivo.clone(),
+        },
+    })
+}
+
+/// Cópia da fonte de som (os blocos vêm de um canal que aceita mais de um leitor).
+fn copiar_audio(a: &Option<FonteAudio>) -> Option<FonteAudio> {
+    match a {
+        Some(FonteAudio::Blocos(rx)) => Some(FonteAudio::Blocos(rx.clone())),
+        Some(FonteAudio::Teste { frequencia }) => Some(FonteAudio::Teste {
+            frequencia: *frequencia,
+        }),
+        None => None,
+    }
+}
+
+/// O erro do portal de tela em palavras para a pessoa.
+fn explicar_portal_tela(e: bifrost_capture::Erro) -> String {
+    use bifrost_capture::Erro as E;
+    match e {
+        E::Cancelado => "Você cancelou a escolha da tela.".into(),
+        E::SemResposta("escolher a tela") => {
+            "Ninguém escolheu a tela a tempo; a janela de escolha foi fechada. Tente de novo."
+                .into()
+        }
+        E::SemResposta(passo) => format!(
+            "O portal de tela do sistema não respondeu ({passo}). Confira se o \
+             xdg-desktop-portal (e o xdg-desktop-portal-kde ou o do seu ambiente) está \
+             rodando e tente de novo."
+        ),
+        outro => format!("O portal de tela falhou: {outro}"),
+    }
+}
+
+/// O erro da câmera em palavras para a pessoa.
+fn explicar_camera(e: bifrost_capture::Erro) -> String {
+    use bifrost_capture::Erro as E;
+    match e {
+        E::SemCamera => "Nenhuma câmera encontrada.".into(),
+        E::Cancelado => "A câmera não foi liberada. Libere o acesso à câmera nas \
+                         configurações de privacidade do sistema e tente de novo."
+            .into(),
+        E::SemResposta(passo) => {
+            format!("O sistema não respondeu ao abrir a câmera ({passo}).")
+        }
+        outro => format!("Não deu para abrir a câmera: {outro}"),
+    }
+}
+
+const TEXTO_ESCOLHER_TELA: &str = "Escolha a tela na janela do sistema…";
+const TEXTO_JANELA_DEMORANDO: &str =
+    "A janela de escolha não apareceu? Procure por ela na barra de tarefas: ela pode ter aberto atrás desta.";
+const TEXTO_CAMERA: &str = "Abrindo a câmera…";
+/// Largura do quadro do tile próprio (sai do ramo local da pipeline, sem codificar).
+const LARGURA_PROPRIA: u32 = 640;
+
 struct Transmissao {
     emissor: Option<Emissor>,
     transmissor: Option<Arc<Transmissor>>,
@@ -518,12 +781,65 @@ struct Transmissao {
     resolucao: Option<(u32, u32)>,
 }
 
+/// A câmera aberta: o vídeo para a pipeline e a sessão (mantém o acesso).
+struct CameraAberta {
+    video: FonteVideo,
+    sessao: Option<bifrost_capture::SessaoCamera>,
+}
+
+async fn abrir_camera(
+    cancelar: tokio::sync::watch::Receiver<bool>,
+) -> Result<CameraAberta, String> {
+    let r = tokio::select! {
+        r = bifrost_capture::pedir_camera() => r,
+        _ = cancelado(cancelar) => return Err("cancelado".into()),
+    };
+    match r {
+        Ok(s) => {
+            let (f, nome) = s.cameras.first().ok_or("Nenhuma câmera encontrada.")?;
+            log::info!(
+                "câmera: usando \"{nome}\" (nó {}, {:?}; {} câmera(s))",
+                f.no,
+                s.origem,
+                s.cameras.len()
+            );
+            let fd = f.duplicar_fd().map_err(|e| e.to_string())?;
+            Ok(CameraAberta {
+                video: FonteVideo::PipeWire { fd, no: f.no },
+                sessao: Some(s),
+            })
+        }
+        // Sem nó de câmera no PipeWire (ex.: sem o monitor V4L2 do WirePlumber): o
+        // dispositivo V4L2 direto. Não é contornar uma recusa: recusa é `Cancelado`.
+        Err(bifrost_capture::Erro::SemCamera) => {
+            let Some(dev) = bifrost_capture::cameras_v4l2().into_iter().next() else {
+                log::info!("câmera: nenhuma no PipeWire nem em /dev/video*");
+                return Err(explicar_camera(bifrost_capture::Erro::SemCamera));
+            };
+            log::info!(
+                "câmera: nenhuma no PipeWire; usando V4L2 \"{}\" ({})",
+                dev.nome,
+                dev.caminho.display()
+            );
+            Ok(CameraAberta {
+                video: FonteVideo::V4l2 {
+                    dispositivo: dev.caminho.display().to_string(),
+                },
+                sessao: None,
+            })
+        }
+        Err(e) => Err(explicar_camera(e)),
+    }
+}
+
 async fn iniciar_transmissao(
     p: &PedidoTransmissao,
     d: &Destino,
     convite: String,
     tx: &flume::Sender<Evento>,
     enviar: &impl Fn(EventoTransmissao),
+    cancelar: tokio::sync::watch::Receiver<bool>,
+    propria: &Arc<Propria>,
 ) -> Result<Transmissao, String> {
     let teste = fonte_de_teste();
     let mudo = Arc::new(AtomicBool::new(p.silenciado));
@@ -542,17 +858,24 @@ async fn iniciar_transmissao(
             padrao: "ball".into(),
         }
     } else {
-        enviar(EventoTransmissao::Escolhendo);
         match p.fonte {
             Fonte::Tela => {
-                let s = bifrost_capture::pedir_tela(bifrost_capture::OpcoesTela::default())
-                    .await
-                    .map_err(|e| match e {
-                        bifrost_capture::Erro::Cancelado => {
-                            "Você cancelou a escolha da tela.".to_string()
+                enviar(EventoTransmissao::Escolhendo(TEXTO_ESCOLHER_TELA));
+                let tx_passo = tx.clone();
+                let s = bifrost_capture::pedir_tela_com(
+                    opcoes_tela(),
+                    bifrost_capture::Prazos::default(),
+                    cancelado(cancelar),
+                    move |passo| {
+                        if passo == bifrost_capture::Passo::Demorando {
+                            let _ = tx_passo.send(Evento::Transmissao(
+                                EventoTransmissao::Escolhendo(TEXTO_JANELA_DEMORANDO),
+                            ));
                         }
-                        outro => format!("O portal de tela falhou: {outro}"),
-                    })?;
+                    },
+                )
+                .await
+                .map_err(explicar_portal_tela)?;
                 let f = s
                     .fontes
                     .first()
@@ -564,20 +887,15 @@ async fn iniciar_transmissao(
                 FonteVideo::PipeWire { fd, no }
             }
             Fonte::Camera => {
-                let s = bifrost_capture::pedir_camera().await.map_err(|e| match e {
-                    bifrost_capture::Erro::SemCamera => "Nenhuma câmera encontrada.".to_string(),
-                    bifrost_capture::Erro::Cancelado => "Você não liberou a câmera.".to_string(),
-                    outro => format!("O portal da câmera falhou: {outro}"),
-                })?;
-                let (f, _) = s.cameras.first().ok_or("Nenhuma câmera encontrada.")?;
-                resolucao = f.tamanho.map(|(w, h)| (w.max(0) as u32, h.max(0) as u32));
-                let fd = f.duplicar_fd().map_err(|e| e.to_string())?;
-                let no = f.no;
-                sessao_camera = Some(s);
-                FonteVideo::PipeWire { fd, no }
+                enviar(EventoTransmissao::Escolhendo(TEXTO_CAMERA));
+                let c = abrir_camera(cancelar).await?;
+                resolucao = None;
+                sessao_camera = c.sessao;
+                c.video
             }
         }
     };
+    log::info!("transmissão: imagem pronta; abrindo o som");
     enviar(EventoTransmissao::Iniciando);
 
     // 2. o som (sem som não impede a imagem)
@@ -596,8 +914,14 @@ async fn iniciar_transmissao(
                     super::descrever_som(&p.programas),
                 )
             }
-            Ok(Err(e)) => (None, format!("Sem som: {e}")),
-            Err(e) => (None, format!("Sem som: {e}")),
+            Ok(Err(e)) => {
+                log::warn!("transmissão: sem som: {e}");
+                (None, format!("Sem som: {e}"))
+            }
+            Err(e) => {
+                log::warn!("transmissão: sem som: {e}");
+                (None, format!("Sem som: {e}"))
+            }
         }
     };
 
@@ -608,18 +932,56 @@ async fn iniciar_transmissao(
         // texto e código: menos quadros, cada um mais nítido
         (Qualidade::Automatica, Conteudo::Texto) => (30, 6000, true),
     };
+    // O tile próprio: um ramo da pipeline, não uma captura a mais.
+    let camera = p.fonte == Fonte::Camera;
+    let (painel, ligado) = propria.abrir(camera);
+    let local = RamoLocal {
+        largura: LARGURA_PROPRIA,
+        // a câmera mexe sempre; a tela, na maior parte do tempo, quase nada
+        fps: if camera { 30 } else { 15 },
+        ligado,
+        entregar: Arc::new(move |q| {
+            painel.publicar(QuadroTela {
+                largura: q.largura,
+                altura: q.altura,
+                rgba: q.rgba.into(),
+            })
+        }),
+    };
+    let reserva = copiar_video(&video).map(|v| (v, copiar_audio(&audio)));
+    let codificador_pedido = teste.then_some(bifrost_media::Codificador::X264);
     let cfg = ConfigPipeline {
         video: Some(video),
         audio,
-        codificador: teste.then_some(bifrost_media::Codificador::X264),
+        codificador: codificador_pedido,
         bitrate_kbps: kbps,
         fps_max: fps,
+        local: Some(local),
         ..Default::default()
     };
-    let (pipeline, quadros) = tokio::task::spawn_blocking(move || Pipeline::iniciar(cfg))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| format!("Não deu para codificar: {e}"))?;
+    log::info!("transmissão: subindo a codificação ({fps} fps, {kbps} kbit/s)");
+    let (mut pipeline, mut quadros) = subir_pipeline(cfg).await?;
+    // Na memória VA o ramo do tile reduz na GPU (vapostproc); isso não dá para testar
+    // aqui sem a placa. Se a negociação falhar, a transmissão não pode cair por causa do
+    // tile: sobe de novo sem ele.
+    if ramo_na_gpu(pipeline.codificador()) {
+        if let Some(e) = primeiro_quadro_ou_erro(&pipeline).await {
+            log::warn!("transmissão: falhou com o tile próprio na GPU ({e}); subindo sem o tile");
+            propria.fechar();
+            let velha = pipeline;
+            let _ = tokio::task::spawn_blocking(move || drop(velha)).await;
+            let (v, a) = reserva.ok_or("Não deu para codificar e não há como tentar de novo.")?;
+            (pipeline, quadros) = subir_pipeline(ConfigPipeline {
+                video: Some(v),
+                audio: a,
+                codificador: codificador_pedido,
+                bitrate_kbps: kbps,
+                fps_max: fps,
+                ..Default::default()
+            })
+            .await?;
+        }
+    }
     let codificador = pipeline
         .codificador()
         .map(|c| format!("{c:?}"))
@@ -654,6 +1016,7 @@ async fn iniciar_transmissao(
         },
         transmissor.clone(),
     );
+    log::info!("transmissão: no ar ({codificador}, som: {som})");
     enviar(EventoTransmissao::NoAr {
         resolucao,
         codificador,
@@ -673,13 +1036,15 @@ async fn iniciar_transmissao(
 }
 
 impl Transmissao {
+    /// Fica no ar até parar; devolve o motivo (para o log).
     async fn rodar(
         &mut self,
         cmd: &mut mpsc::UnboundedReceiver<CmdTx>,
-        _tx: &flume::Sender<Evento>,
         enviar: &impl Fn(EventoTransmissao),
-    ) {
-        let Some(emissor) = &self.emissor else { return };
+    ) -> String {
+        let Some(emissor) = &self.emissor else {
+            return "sem emissor".into();
+        };
         let eventos = emissor.eventos();
         let mut tique = tokio::time::interval(Duration::from_secs(1));
         let mut bytes_antes = 0u64;
@@ -689,7 +1054,7 @@ impl Transmissao {
         loop {
             tokio::select! {
                 e = eventos.recv_async() => {
-                    let Ok(e) = e else { break };
+                    let Ok(e) = e else { return "o emissor fechou o canal de eventos".into() };
                     match e {
                         EventoEmissor::NaSala { voce, .. } => {
                             problema = None;
@@ -697,7 +1062,7 @@ impl Transmissao {
                         }
                         EventoEmissor::Recusado { motivo } => {
                             enviar(EventoTransmissao::Erro(format!("O servidor recusou a transmissão: {motivo}")));
-                            break;
+                            return format!("o servidor recusou: {motivo}");
                         }
                         EventoEmissor::Caiu { reconecta_em, .. } => {
                             problema = Some(match reconecta_em {
@@ -713,19 +1078,21 @@ impl Transmissao {
                         }
                         EventoEmissor::Transmissor(EventoTransmissor::Desconectado(p))
                         | EventoEmissor::Saiu { quem: p } => quem.retain(|q| *q != p),
-                        EventoEmissor::Encerrado => break,
+                        EventoEmissor::Encerrado => return "o emissor encerrou".into(),
                         _ => {}
                     }
                 }
                 _ = tique.tick() => {
-                    let (Some(pipeline), Some(transmissor)) = (&self.pipeline, &self.transmissor) else { break };
+                    let (Some(pipeline), Some(transmissor)) = (&self.pipeline, &self.transmissor) else {
+                        return "sem pipeline".into();
+                    };
                     let agora = pipeline.estatisticas.bytes_video.load(Ordering::Relaxed);
                     let kbps = (agora.saturating_sub(bytes_antes) * 8 / 1000) as u32;
                     bytes_antes = agora;
                     let assistindo = transmissor.espectadores();
                     if let Some(e) = pipeline.erro() {
                         enviar(EventoTransmissao::Erro(format!("A codificação parou: {e}")));
-                        break;
+                        return format!("a codificação parou: {e}");
                     }
                     enviar(EventoTransmissao::Medidas(Medidas {
                         resolucao: self.resolucao,
@@ -737,7 +1104,8 @@ impl Transmissao {
                     }));
                 }
                 c = cmd.recv() => match c {
-                    None | Some(CmdTx::Parar) => break,
+                    None => return "o motor saiu".into(),
+                    Some(CmdTx::Parar) => return "a pessoa parou".into(),
                     Some(CmdTx::Silenciar(m)) => self.mudo.store(m, Ordering::Relaxed),
                     Some(CmdTx::Programas(l)) => {
                         if let Some(c) = &self.captura {
@@ -750,11 +1118,12 @@ impl Transmissao {
         }
     }
 
-    async fn encerrar(&mut self) {
+    async fn encerrar(&mut self, propria: &Propria) {
         if let Some(e) = self.emissor.take() {
             e.sair().await;
         }
         self.parar_teste.store(true, Ordering::Relaxed);
+        propria.fechar();
         let transmissor = self.transmissor.take();
         let pipeline = self.pipeline.take();
         let captura = self.captura.take();
@@ -768,5 +1137,199 @@ impl Transmissao {
         if let Some(s) = self.sessao_tela.take() {
             let _ = s.fechar().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    /// O caso do relato: a transmissão de câmera acabou (a tarefa terminou e mandou
+    /// "Parou"), nenhum evento da sala veio depois, e a pessoa clicou em "Compartilhar".
+    /// O pedido tem que começar, e não ser ignorado.
+    #[tokio::test]
+    async fn pedido_depois_de_uma_transmissao_que_acabou_comeca() {
+        let mut vaga: Vaga<&str, ()> = Vaga::nova();
+        let (c, _rx) = mpsc::unbounded_channel();
+        vaga.ligar(c, tokio::spawn(async {}));
+        // espera a tarefa acabar sem passar pelo laço
+        while !vaga.atual.as_ref().unwrap().1.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !vaga.enviar(()),
+            "não há transmissão viva para receber comandos"
+        );
+        assert_eq!(vaga.pedir("tela"), Some("tela"));
+        assert!(!vaga.ocupada());
+    }
+
+    #[tokio::test]
+    async fn pedido_durante_o_encerramento_espera_e_comeca_depois() {
+        let mut vaga: Vaga<&str, ()> = Vaga::nova();
+        let (c, _rx) = mpsc::unbounded_channel();
+        let (fim_tx, fim_rx) = tokio::sync::oneshot::channel::<()>();
+        vaga.ligar(
+            c,
+            tokio::spawn(async move {
+                let _ = fim_rx.await;
+            }),
+        );
+        assert_eq!(vaga.pedir("camera"), None);
+        assert!(vaga.ocupada());
+        // `terminou` pode ser cancelada (o select! do laço faz isso o tempo todo)
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), vaga.terminou())
+                .await
+                .is_err()
+        );
+        assert!(vaga.ocupada());
+        fim_tx.send(()).unwrap();
+        let p = tokio::time::timeout(Duration::from_secs(2), vaga.terminou())
+            .await
+            .expect("terminou não voltou");
+        assert_eq!(p, Some("camera"));
+        assert!(!vaga.ocupada());
+    }
+
+    #[tokio::test]
+    async fn cancelar_o_pedido_que_esperava() {
+        let mut vaga: Vaga<&str, ()> = Vaga::nova();
+        let (c, _rx) = mpsc::unbounded_channel();
+        vaga.ligar(c, tokio::spawn(std::future::pending::<()>()));
+        assert_eq!(vaga.pedir("tela"), None);
+        assert!(vaga.cancelar_pendente());
+        assert!(!vaga.cancelar_pendente());
+        assert!(vaga.enviar(()));
+        vaga.atual.take().unwrap().1.abort();
+    }
+
+    #[tokio::test]
+    async fn cancelado_so_termina_quando_cancelam() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let mut f = std::pin::pin!(cancelado(rx));
+        assert!(tokio::time::timeout(Duration::from_millis(20), &mut f)
+            .await
+            .is_err());
+        tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), &mut f)
+            .await
+            .expect("não terminou depois de cancelar");
+        // Sem quem cancele, nunca termina (não pode virar um "cancelado" falso).
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        drop(tx);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), cancelado(rx))
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn mensagens_do_portal() {
+        use bifrost_capture::Erro as E;
+        assert!(explicar_portal_tela(E::Cancelado).contains("cancelou"));
+        assert!(explicar_portal_tela(E::SemResposta("escolher a tela")).contains("a tempo"));
+        assert!(explicar_portal_tela(E::SemResposta("criar a sessão")).contains("não respondeu"));
+        assert!(explicar_camera(E::Cancelado).contains("não foi liberada"));
+        assert_eq!(explicar_camera(E::SemCamera), "Nenhuma câmera encontrada.");
+    }
+
+    /// De ponta a ponta com um bifrost-server de verdade (`bifrost-server --dev`) e a fonte
+    /// de teste: compartilhar, parar, esperar (sem nenhum evento da sala) e compartilhar
+    /// de novo. Com o laço antigo a segunda vez ficava em "Abrindo…" para sempre.
+    /// Roda só com `BIFROST_SERVIDOR_TESTE=http://127.0.0.1:PORTA`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn compartilhar_de_novo_depois_de_parar() {
+        let Ok(servidor) = std::env::var("BIFROST_SERVIDOR_TESTE") else {
+            eprintln!("sem BIFROST_SERVIDOR_TESTE; pulando");
+            return;
+        };
+        let _ = env_logger::builder().is_test(true).try_init();
+        std::env::set_var("BIFROST_FONTE_TESTE", "1");
+        let sala = criar_sala(servidor.clone(), Vec::new()).await.unwrap();
+        let d = Destino {
+            servidor,
+            cabecalhos: Vec::new(),
+            sala: sala.sala,
+            convite_espectador: sala.convite_espectador,
+            convite_emissor: Some(sala.convite_emissor),
+            nome: "teste".into(),
+        };
+        let (motor, ev) = super::super::Motor::iniciar(d);
+        let esperar = |o_que: &'static str, f: fn(&Evento) -> bool| {
+            let ev = ev.clone();
+            async move {
+                let fim = tokio::time::Instant::now() + Duration::from_secs(20);
+                loop {
+                    let e = tokio::time::timeout_at(fim, ev.recv_async())
+                        .await
+                        .unwrap_or_else(|_| panic!("sem {o_que} em 20 s"))
+                        .unwrap();
+                    if f(&e) {
+                        return;
+                    }
+                }
+            }
+        };
+        esperar("NaSala", |e| matches!(e, Evento::NaSala { .. })).await;
+        for _vez in 1..=3 {
+            motor.enviar(Comando::Transmitir(PedidoTransmissao {
+                fonte: Fonte::Tela,
+                conteudo: Conteudo::Jogo,
+                qualidade: Qualidade::Fixa {
+                    fps: 30,
+                    kbps: 1000,
+                },
+                programas: Vec::new(),
+                silenciado: false,
+            }));
+            esperar("NoAr", |e| {
+                matches!(e, Evento::Transmissao(EventoTransmissao::NoAr { .. }))
+            })
+            .await;
+            // O tile "Sua tela": desligado por padrão; ligado, recebe quadros do ramo
+            // local da pipeline (sem rede).
+            assert_eq!(motor.transmitindo(), Some(false));
+            if _vez == 1 {
+                assert!(motor.vista_propria().is_none(), "a tela começa escondida");
+                motor.mostrar_propria(true);
+            } else {
+                assert!(
+                    motor.vista_propria().is_some(),
+                    "a escolha vale para a próxima"
+                );
+            }
+            let v = motor.vista_propria().expect("ligada");
+            assert!(!v.camera);
+            let fim = tokio::time::Instant::now() + Duration::from_secs(5);
+            while v.painel.geracao() < 5 {
+                assert!(
+                    tokio::time::Instant::now() < fim,
+                    "o tile próprio não recebeu quadros"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            motor.enviar(Comando::PararTransmissao);
+            esperar("Parou", |e| {
+                matches!(e, Evento::Transmissao(EventoTransmissao::Parou))
+            })
+            .await;
+            assert!(
+                motor.vista_propria().is_none(),
+                "o tile some quando a transmissão para"
+            );
+            // Nada acontece na sala por um tempo (como no PC do dono).
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            while ev.try_recv().is_ok() {}
+        }
+        // Parar com nada rodando responde "Parou" (a interface não fica em "Parando…").
+        motor.enviar(Comando::PararTransmissao);
+        esperar("Parou sem transmissão", |e| {
+            matches!(e, Evento::Transmissao(EventoTransmissao::Parou))
+        })
+        .await;
+        drop(motor);
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }

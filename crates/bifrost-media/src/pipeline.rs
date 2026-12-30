@@ -3,6 +3,8 @@
 //! ```text
 //! vídeo:  <fonte> ─(filtro: iguais/limite de fps)→ <conversão> → <codificador> → h264parse
 //!                  → video/x-h264,stream-format=byte-stream,alignment=au → appsink
+//!          (com `local`: um `tee` logo antes do codificador; o outro ramo, numa fila que
+//!           descarta, reduz para RGBA pequeno → appsink: a pessoa vê o que está enviando)
 //! áudio:  appsrc (blocos do bifrost-audio) | audiotestsrc → audioconvert → audioresample
 //!                  → opusenc (10 ms, FEC, 128 kbit/s) → appsink
 //! ```
@@ -56,6 +58,41 @@ pub enum FonteAudio {
     Blocos(flume::Receiver<BlocoAudio>),
 }
 
+/// Um quadro do ramo local (RGBA8, linhas contíguas).
+#[derive(Debug)]
+pub struct QuadroLocal {
+    pub largura: u32,
+    pub altura: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Ramo local do vídeo: o mesmo quadro que vai para o codificador, reduzido, para a
+/// própria pessoa ver a transmissão (ou a câmera) sem passar pela rede.
+///
+/// Sai de um `tee` **depois** da conversão do codificador: as caps ali já estão fixas
+/// (I420/NV12 ou memória VA), então o ramo não muda a negociação nem tira o DMA-BUF do
+/// codificador. Ele tem fila própria que descarta (nunca segura o codificador) e, com
+/// `ligado` em `false`, os quadros são jogados fora na entrada da fila, sem custo.
+pub struct RamoLocal {
+    /// Largura do quadro entregue (a altura segue a proporção).
+    pub largura: u32,
+    /// Limite de quadros por segundo do ramo.
+    pub fps: u32,
+    /// Pode ser trocado a qualquer momento.
+    pub ligado: Arc<AtomicBool>,
+    pub entregar: Arc<dyn Fn(QuadroLocal) + Send + Sync>,
+}
+
+impl std::fmt::Debug for RamoLocal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RamoLocal")
+            .field("largura", &self.largura)
+            .field("fps", &self.fps)
+            .field("ligado", &self.ligado.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
 /// Configuração da pipeline.
 #[derive(Debug)]
 pub struct ConfigPipeline {
@@ -77,6 +114,8 @@ pub struct ConfigPipeline {
     /// Deixar o `pipewiresrc` negociar DMA-BUF (sem cópia) quando o codificador aceita.
     /// `false` força memória comum (reserva se a negociação DMA-BUF falhar no driver).
     pub dmabuf: bool,
+    /// Ramo local (ver a própria transmissão). Só vale com vídeo.
+    pub local: Option<RamoLocal>,
 }
 
 impl Default for ConfigPipeline {
@@ -93,6 +132,7 @@ impl Default for ConfigPipeline {
             deduplicar: true,
             manter_vivo: 1000,
             dmabuf: true,
+            local: None,
         }
     }
 }
@@ -168,10 +208,72 @@ impl Deduplicador {
     }
 }
 
+/// Intervalo mínimo entre dois quadros-chave pedidos ao codificador.
+const CHAVE_MIN: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// O que fazer com um pedido de quadro-chave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PedidoChave {
+    /// Manda já.
+    Agora,
+    /// Dentro do intervalo: manda um só quando ele acabar.
+    Depois(std::time::Duration),
+    /// Já tem um marcado para o fim do intervalo, que vale por este.
+    JaMarcado,
+}
+
+/// Junta pedidos de quadro-chave próximos num só, **sem perder o último**.
+///
+/// Antes o pedido que caía nos 250 ms do anterior era jogado fora. Quando dois
+/// espectadores conectam com ~100 ms de diferença (dois apps, ou o emissor voltando
+/// para uma sala com gente), o IDR do primeiro sai antes do segundo estar ligado e o
+/// pedido do segundo era descartado: ele ficava só com quadros P (sem imagem) até o
+/// próximo pedido, 3 s ou mais depois.
+#[derive(Debug, Default)]
+struct LimiteChave {
+    ultimo: Option<std::time::Instant>,
+    marcado: bool,
+}
+
+impl LimiteChave {
+    fn pedir(&mut self, agora: std::time::Instant) -> PedidoChave {
+        if self.marcado {
+            return PedidoChave::JaMarcado;
+        }
+        match self.ultimo {
+            Some(t) if agora.saturating_duration_since(t) < CHAVE_MIN => {
+                self.marcado = true;
+                PedidoChave::Depois(CHAVE_MIN - agora.saturating_duration_since(t))
+            }
+            _ => {
+                self.ultimo = Some(agora);
+                PedidoChave::Agora
+            }
+        }
+    }
+
+    /// O pedido marcado saiu.
+    fn disparou(&mut self, agora: std::time::Instant) {
+        self.marcado = false;
+        self.ultimo = Some(agora);
+    }
+}
+
 struct Interno {
     pipeline: gst::Pipeline,
     codificador: Option<(Codificador, gst::Element)>,
-    ultimo_pedido_chave: Mutex<Option<std::time::Instant>>,
+    limite_chave: Arc<Mutex<LimiteChave>>,
+}
+
+fn mandar_quadro_chave(enc: &gst::Element) {
+    let ev = gstreamer_video::UpstreamForceKeyUnitEvent::builder()
+        .all_headers(true)
+        .build();
+    if let Some(pad) = enc.static_pad("src") {
+        if !pad.send_event(ev) {
+            log::debug!("codificador recusou o pedido de quadro-chave");
+        }
+    }
 }
 
 impl ControleCodificador for Interno {
@@ -179,26 +281,38 @@ impl ControleCodificador for Interno {
         let Some((_, enc)) = &self.codificador else {
             return;
         };
-        // No máximo um pedido a cada 250 ms (vários espectadores pedindo ao mesmo tempo
-        // viram um IDR só).
-        {
-            let mut ult = self
-                .ultimo_pedido_chave
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let agora = std::time::Instant::now();
-            if ult.is_some_and(|t| agora.duration_since(t) < std::time::Duration::from_millis(250))
-            {
-                return;
-            }
-            *ult = Some(agora);
-        }
-        let ev = gstreamer_video::UpstreamForceKeyUnitEvent::builder()
-            .all_headers(true)
-            .build();
-        if let Some(pad) = enc.static_pad("src") {
-            if !pad.send_event(ev) {
-                log::debug!("codificador recusou o pedido de quadro-chave");
+        // No máximo um a cada 250 ms (vários espectadores pedindo ao mesmo tempo viram
+        // um IDR só), mas o que chega dentro do intervalo sai no fim dele.
+        let pedido = self
+            .limite_chave
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pedir(std::time::Instant::now());
+        match pedido {
+            PedidoChave::Agora => mandar_quadro_chave(enc),
+            PedidoChave::JaMarcado => {}
+            PedidoChave::Depois(espera) => {
+                let enc_depois = enc.clone();
+                let limite = self.limite_chave.clone();
+                let r = std::thread::Builder::new()
+                    .name("bifrost-quadro-chave".into())
+                    .spawn(move || {
+                        std::thread::sleep(espera);
+                        limite
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .disparou(std::time::Instant::now());
+                        mandar_quadro_chave(&enc_depois);
+                    });
+                if r.is_err() {
+                    // Sem thread: manda já (melhor um IDR a mais que um espectador sem
+                    // imagem).
+                    self.limite_chave
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .disparou(std::time::Instant::now());
+                    mandar_quadro_chave(enc);
+                }
             }
         }
     }
@@ -283,11 +397,22 @@ impl Pipeline {
                     format!("v4l2src name=fonte_video device=\"{dispositivo}\" ! videoconvert")
                 }
             };
+            // Cada ramo do tee precisa da sua fila: sem ela, o primeiro ramo segura o fio
+            // do tee (o codificador acumula quadros, o appsink espera) e o outro nunca
+            // recebe nada (a pipeline nem sai de PAUSED). A do codificador é igual à de
+            // antes da conversão: curta e descartando, nunca acumula atraso.
+            let (tee, local) = match &cfg.local {
+                Some(l) => (
+                    " ! tee name=tee_video ! queue max-size-buffers=2 leaky=downstream",
+                    ramo_local(cod, l),
+                ),
+                None => ("", String::new()),
+            };
             partes.push(format!(
-                "{fonte} ! identity name=filtro_video silent=true ! queue max-size-buffers=2 leaky=downstream ! {} ! \
+                "{fonte} ! identity name=filtro_video silent=true ! queue max-size-buffers=2 leaky=downstream ! {}{tee} ! \
                  {} name=codificador ! h264parse config-interval=-1 ! \
                  video/x-h264,stream-format=byte-stream,alignment=au ! \
-                 appsink name=saida_video sync=false emit-signals=false enable-last-sample=false max-buffers=8 drop=false",
+                 appsink name=saida_video sync=false emit-signals=false enable-last-sample=false max-buffers=8 drop=false{local}",
                 cod.conversao(),
                 cod.fabrica()
             ));
@@ -396,15 +521,18 @@ impl Pipeline {
                     .lock()
                     .map(|mut d| d.decidir(pts, hash))
                     .unwrap_or(Decisao::Passa);
+                // Descartar com `Handled` (o gstreamer-rs solta o buffer): com `Drop` o
+                // núcleo do GStreamer tenta soltar de novo um ponteiro já nulo e imprime um
+                // GStreamer-CRITICAL a cada quadro descartado (tela parada = dezenas por s).
                 match decisao {
                     Decisao::Passa => gst::PadProbeReturn::Ok,
                     Decisao::Igual => {
                         e.iguais_descartados.fetch_add(1, Ordering::Relaxed);
-                        gst::PadProbeReturn::Drop
+                        gst::PadProbeReturn::Handled
                     }
                     Decisao::ExcessoFps => {
                         e.excesso_fps_descartados.fetch_add(1, Ordering::Relaxed);
-                        gst::PadProbeReturn::Drop
+                        gst::PadProbeReturn::Handled
                     }
                 }
             });
@@ -416,6 +544,9 @@ impl Pipeline {
                 tx.clone(),
                 estat.clone(),
             )?;
+            if let Some(l) = cfg.local {
+                ligar_local(&pipeline, l)?;
+            }
         }
 
         let parar = Arc::new(AtomicBool::new(false));
@@ -501,7 +632,7 @@ impl Pipeline {
         let interno = Arc::new(Interno {
             pipeline,
             codificador: enc,
-            ultimo_pedido_chave: Mutex::new(None),
+            limite_chave: Arc::new(Mutex::new(LimiteChave::default())),
         });
         Ok((
             Self {
@@ -549,6 +680,109 @@ impl Drop for Pipeline {
             let _ = t.join();
         }
     }
+}
+
+/// O ramo local na sintaxe do `gst-launch` (começa no `tee_video.`).
+fn ramo_local(cod: Codificador, l: &RamoLocal) -> String {
+    let largura = l.largura.clamp(16, 1920);
+    let fps = l.fps.clamp(1, 60);
+    let existe = |f: &str| gst::ElementFactory::find(f).is_some();
+    // Na memória VA (vah264enc/vaapih264enc), a redução e a cópia para a memória comum
+    // ficam na GPU, no mesmo elemento que a conversão do codificador usa.
+    let reduzir = match cod {
+        Codificador::VaH264 | Codificador::VaH264Lp if existe("vapostproc") => "vapostproc",
+        Codificador::VaapiH264 if existe("vaapipostproc") => "vaapipostproc",
+        _ => "videoscale",
+    };
+    format!(
+        "  tee_video. ! queue name=fila_local max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
+         videorate drop-only=true max-rate={fps} ! {reduzir} ! \
+         video/x-raw,width={largura},pixel-aspect-ratio=1/1 ! videoconvert ! video/x-raw,format=RGBA ! \
+         appsink name=saida_local sync=false max-buffers=1 drop=true emit-signals=false enable-last-sample=false"
+    )
+}
+
+/// Liga a sonda (ligado/desligado) e a entrega do ramo local.
+fn ligar_local(pipeline: &gst::Pipeline, l: RamoLocal) -> Result<(), Erro> {
+    let fila = pipeline
+        .by_name("fila_local")
+        .ok_or_else(|| Erro::Gst("sem fila_local".into()))?;
+    let pad = fila
+        .static_pad("sink")
+        .ok_or_else(|| Erro::Gst("fila_local sem pad".into()))?;
+    let ligado = l.ligado.clone();
+    pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+        if ligado.load(Ordering::Relaxed) {
+            gst::PadProbeReturn::Ok
+        } else {
+            // `Handled`, não `Drop`: o gstreamer-rs já tirou o buffer do `info` (e o solta
+            // aqui); com `Drop` o núcleo do GStreamer ainda tenta soltar o ponteiro nulo e
+            // imprime um GStreamer-CRITICAL por quadro (gst_mini_object_unref).
+            gst::PadProbeReturn::Handled
+        }
+    });
+    let sink = pipeline
+        .by_name("saida_local")
+        .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
+        .ok_or_else(|| Erro::Gst("sem saida_local".into()))?;
+    let entregar = l.entregar;
+    let primeiro = AtomicBool::new(true);
+    sink.set_callbacks(
+        gst_app::AppSinkCallbacks::builder()
+            .new_sample(move |s| {
+                let amostra = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                if let Some(q) = quadro_local(&amostra) {
+                    if primeiro.swap(false, Ordering::Relaxed) {
+                        log::info!("ramo local: primeiro quadro {}×{}", q.largura, q.altura);
+                    }
+                    entregar(q);
+                }
+                Ok(gst::FlowSuccess::Ok)
+            })
+            .build(),
+    );
+    log::info!(
+        "ramo local: {} px, até {} fps, {}",
+        l.largura,
+        l.fps,
+        if l.ligado.load(Ordering::Relaxed) {
+            "ligado"
+        } else {
+            "desligado"
+        }
+    );
+    Ok(())
+}
+
+/// O quadro RGBA da amostra, sem o preenchimento de fim de linha.
+fn quadro_local(amostra: &gst::Sample) -> Option<QuadroLocal> {
+    let info = gstreamer_video::VideoInfo::from_caps(amostra.caps()?).ok()?;
+    let buf = amostra.buffer()?;
+    let mapa = buf.map_readable().ok()?;
+    let stride = usize::try_from(*info.stride().first()?).ok()?;
+    let rgba = juntar_linhas(mapa.as_slice(), info.width(), info.height(), stride)?;
+    Some(QuadroLocal {
+        largura: info.width(),
+        altura: info.height(),
+        rgba,
+    })
+}
+
+/// Copia `altura` linhas de `largura` pixels RGBA a partir de linhas de `stride` bytes.
+fn juntar_linhas(dados: &[u8], largura: u32, altura: u32, stride: usize) -> Option<Vec<u8>> {
+    let linha = largura as usize * 4;
+    let altura = altura as usize;
+    if linha == 0 || altura == 0 || stride < linha || dados.len() < stride * (altura - 1) + linha {
+        return None;
+    }
+    if stride == linha {
+        return Some(dados[..linha * altura].to_vec());
+    }
+    let mut v = Vec::with_capacity(linha * altura);
+    for l in 0..altura {
+        v.extend_from_slice(&dados[l * stride..l * stride + linha]);
+    }
+    Some(v)
 }
 
 fn ligar_appsink(
@@ -664,6 +898,28 @@ fn alimentar_audio(
 
 #[cfg(test)]
 mod testes {
+    use super::{LimiteChave, PedidoChave, CHAVE_MIN};
+
+    #[test]
+    fn pedido_de_chave_no_intervalo_nao_se_perde() {
+        let t0 = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        let mut l = LimiteChave::default();
+        assert_eq!(l.pedir(t0), PedidoChave::Agora);
+        // O segundo espectador conecta 100 ms depois: sai no fim do intervalo.
+        assert_eq!(
+            l.pedir(t0 + ms(100)),
+            PedidoChave::Depois(CHAVE_MIN - ms(100))
+        );
+        // Um terceiro no mesmo intervalo vai junto com o marcado.
+        assert_eq!(l.pedir(t0 + ms(120)), PedidoChave::JaMarcado);
+        l.disparou(t0 + ms(250));
+        // Logo depois do disparo, o intervalo conta a partir dele.
+        assert_eq!(l.pedir(t0 + ms(300)), PedidoChave::Depois(ms(200)));
+        l.disparou(t0 + ms(500));
+        assert_eq!(l.pedir(t0 + ms(800)), PedidoChave::Agora);
+    }
+
     use super::*;
 
     const MS: u64 = 1_000_000;
@@ -683,5 +939,82 @@ mod testes {
         // DMA-BUF (sem hash): só o limite de fps.
         assert_eq!(d.decidir(1040 * MS, None), Decisao::Passa);
         assert_eq!(d.decidir(1060 * MS, None), Decisao::Passa);
+    }
+
+    #[test]
+    fn juntar_linhas_com_e_sem_preenchimento() {
+        let d: Vec<u8> = (0..24).collect();
+        assert_eq!(juntar_linhas(&d, 2, 3, 8).unwrap(), d);
+        assert_eq!(
+            juntar_linhas(&d, 1, 3, 8).unwrap(),
+            vec![0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19]
+        );
+        // A última linha não precisa do preenchimento.
+        assert_eq!(juntar_linhas(&d[..20], 1, 3, 8).unwrap().len(), 12);
+        assert!(juntar_linhas(&d, 4, 3, 8).is_none());
+        assert!(juntar_linhas(&d, 0, 3, 8).is_none());
+        assert!(juntar_linhas(&d, 2, 4, 8).is_none());
+    }
+
+    /// O ramo local entrega RGBA pequeno na proporção da fonte, para quando é desligado,
+    /// e o codificador segue enviando o tempo todo.
+    #[test]
+    fn ramo_local_liga_desliga_sem_parar_o_codificador() {
+        if crate::iniciar_gst().is_err() || !fabrica_existe("x264enc") {
+            eprintln!("sem GStreamer/x264enc aqui; pulando");
+            return;
+        }
+        let ligado = Arc::new(AtomicBool::new(true));
+        let (tx_l, rx_l) = flume::unbounded::<QuadroLocal>();
+        let cfg = ConfigPipeline {
+            video: Some(FonteVideo::Teste {
+                largura: 1280,
+                altura: 720,
+                fps: 30,
+                padrao: "ball".into(),
+            }),
+            codificador: Some(Codificador::X264),
+            bitrate_kbps: 1500,
+            local: Some(RamoLocal {
+                largura: 320,
+                fps: 15,
+                ligado: ligado.clone(),
+                entregar: Arc::new(move |q| {
+                    let _ = tx_l.send(q);
+                }),
+            }),
+            ..Default::default()
+        };
+        let (p, rx) = Pipeline::iniciar(cfg).expect("pipeline");
+        let q = rx_l
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("nenhum quadro local em 5 s");
+        assert_eq!((q.largura, q.altura), (320, 180));
+        assert_eq!(q.rgba.len(), 320 * 180 * 4);
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let n = rx_l.drain().count();
+        assert!(
+            (8..=20).contains(&n),
+            "{n} quadros locais em 1 s (limite 15)"
+        );
+
+        ligado.store(false, Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        rx_l.drain().count();
+        let antes = p.estatisticas.quadros_video.load(Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        assert_eq!(rx_l.drain().count(), 0, "desligado ainda entrega quadros");
+        let depois = p.estatisticas.quadros_video.load(Ordering::Relaxed);
+        assert!(
+            depois - antes >= 20,
+            "o codificador parou: {antes} → {depois}"
+        );
+
+        ligado.store(true, Ordering::Relaxed);
+        rx_l.recv_timeout(std::time::Duration::from_secs(2))
+            .expect("religado não voltou a entregar");
+        assert!(p.erro().is_none(), "erro: {:?}", p.erro());
+        drop(p);
+        drop(rx);
     }
 }

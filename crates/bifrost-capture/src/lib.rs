@@ -41,7 +41,10 @@ mod receptor;
 mod v4l2;
 
 #[cfg(target_os = "linux")]
-pub use portal::{pedir_camera, pedir_tela, OpcoesTela, SessaoCamera, SessaoTela};
+pub use portal::{
+    pedir_camera, pedir_tela, pedir_tela_com, OpcoesTela, OrigemCamera, Passo, Prazos,
+    SessaoCamera, SessaoTela,
+};
 #[cfg(all(target_os = "linux", feature = "pipewire-nativo"))]
 pub use receptor::{OpcoesReceptor, Receptor};
 pub use v4l2::{cameras_v4l2, DispositivoV4l2};
@@ -165,6 +168,9 @@ pub enum Erro {
     PipeWire(String),
     #[error("nenhuma câmera disponível")]
     SemCamera,
+    /// O portal (ou o PipeWire) não respondeu a tempo; diz em que passo.
+    #[error("sem resposta ({0})")]
+    SemResposta(&'static str),
     #[error("não suportado nesta plataforma por este crate")]
     NaoSuportado,
     #[error("E/S: {0}")]
@@ -215,6 +221,17 @@ pub fn ler_token(nome: &str) -> Option<String> {
     (!t.is_empty()).then(|| t.to_string())
 }
 
+/// Apaga o token guardado (ex.: o portal não aceitou mais).
+pub fn apagar_token(nome: &str) {
+    if let Some(c) = caminho_token(nome) {
+        match std::fs::remove_file(&c) {
+            Ok(()) => log::info!("token \"{nome}\" apagado"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => log::warn!("não consegui apagar o token \"{nome}\": {e}"),
+        }
+    }
+}
+
 /// Guarda o token com permissão só do dono (é ele que dá acesso à tela sem perguntar).
 pub fn salvar_token(nome: &str, token: &str) -> std::io::Result<()> {
     let caminho = caminho_token(nome).ok_or_else(|| std::io::Error::other("sem HOME"))?;
@@ -249,6 +266,10 @@ mod testes {
         assert_eq!(ler_token("tela/prova"), None);
         salvar_token("tela/prova", "abc-123\n").unwrap();
         assert_eq!(ler_token("tela/prova"), Some("abc-123".into()));
+        apagar_token("tela/prova");
+        assert_eq!(ler_token("tela/prova"), None);
+        apagar_token("tela/prova");
+        salvar_token("tela/prova", "abc-123\n").unwrap();
         let c = caminho_token("tela/prova").unwrap();
         assert!(c.ends_with("bifrost/tela_prova.token"));
         #[cfg(unix)]

@@ -5,7 +5,9 @@
 
 use tokio::sync::mpsc;
 
-use super::{Comando, Destino, Evento, ProgramaSom, Recursos, SalaNova};
+use std::sync::Arc;
+
+use super::{Comando, Destino, Evento, ProgramaSom, Propria, Recursos, SalaNova};
 
 const MOTIVO: &str = "No Windows, entrar em salas ainda não funciona nesta versão: a conexão \
                       com o servidor e o envio P2P ainda dependem do GStreamer do Linux.";
@@ -59,7 +61,12 @@ pub async fn listar_programas() -> Result<Vec<ProgramaSom>, String> {
     }
 }
 
-pub fn rodar(_: Destino, mut cmd: mpsc::UnboundedReceiver<Comando>, tx: flume::Sender<Evento>) {
+pub fn rodar(
+    _: Destino,
+    mut cmd: mpsc::UnboundedReceiver<Comando>,
+    tx: flume::Sender<Evento>,
+    _: Arc<Propria>,
+) {
     let _ = tx.send(Evento::Recusado(MOTIVO.into()));
     tokio::spawn(async move { while cmd.recv().await.is_some() {} });
 }
