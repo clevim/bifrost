@@ -2,6 +2,13 @@
 # AppRun do Bifrost: sem argumentos abre o app; "prova" e "servidor" abrem as ferramentas.
 AQUI="$(dirname "$(readlink -f "$0")")"
 [ -f "$AQUI/apprun-hooks/linuxdeploy-plugin-gstreamer.sh" ] && . "$AQUI/apprun-hooks/linuxdeploy-plugin-gstreamer.sh"
+# Registro de plugins só do AppImage. O padrão (~/.cache/gstreamer-1.0) é o mesmo do
+# GStreamer do sistema, de outra versão: os dois ficariam refazendo o registro um do
+# outro, e um registro velho pode esconder um codificador que funciona.
+if [ -z "$GST_REGISTRY_1_0" ]; then
+  GST_REGISTRY_1_0="${XDG_CACHE_HOME:-$HOME/.cache}/bifrost/gstreamer-registro.bin"
+  export GST_REGISTRY_1_0
+fi
 case "$1" in
   prova)    shift; exec "$AQUI/usr/bin/bifrost-prova" "$@" ;;
   servidor) shift; exec "$AQUI/usr/bin/bifrost-server" "$@" ;;

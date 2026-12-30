@@ -4,9 +4,16 @@
 //!
 //! 1. `vah264enc` / `vah264lpenc` — VA-API novo (plugin `va`, AMD/Intel no Mesa/iHD);
 //! 2. `vaapih264enc` — VA-API antigo (gstreamer-vaapi);
-//! 3. `nvh264enc` — NVENC;
+//! 3. NVENC: `nvcudah264enc`, `nvh264enc` ou `nvautogpuh264enc` (veja abaixo);
 //! 4. `qsvh264enc` — Intel Quick Sync (oneVPL);
 //! 5. `x264enc` (`tune=zerolatency`) — CPU, reserva.
+//!
+//! O nome do NVENC muda com a versão do GStreamer. Até a 1.24, `nvh264enc` é o
+//! codificador antigo, que só conhece os presets velhos do NVENC; a NVIDIA tirou esses
+//! presets do driver na série R550, então com driver novo ele não abre sessão. O
+//! codificador novo (presets P1..P7) se chama `nvcudah264enc` na 1.24 e passou a se
+//! chamar `nvh264enc` na 1.26. Por isso os três nomes são testados: o AppImage e o
+//! Ubuntu 24.04 trazem a 1.24; o Arch e o CachyOS, a 1.26 ou mais nova.
 //!
 //! "Existe" = a fábrica do elemento está registrada. "Inicializa" = uma pipeline de teste
 //! (`videotestsrc num-buffers=3 ! ... ! <codificador> ! fakesink`) chega ao fim sem erro:
@@ -26,18 +33,25 @@ pub enum Codificador {
     VaH264,
     VaH264Lp,
     VaapiH264,
+    /// NVENC novo no GStreamer 1.24 (`nvcudah264enc`).
+    NvCudaH264,
+    /// `nvh264enc`: o NVENC novo a partir da 1.26; o antigo até a 1.24.
     NvH264,
+    /// NVENC novo escolhendo a GPU sozinho (`nvautogpuh264enc`, 1.24).
+    NvAutoGpuH264,
     QsvH264,
     X264,
 }
 
 impl Codificador {
     /// Todos, na ordem de preferência.
-    pub const ORDEM: [Codificador; 6] = [
+    pub const ORDEM: [Codificador; 8] = [
         Codificador::VaH264,
         Codificador::VaH264Lp,
         Codificador::VaapiH264,
+        Codificador::NvCudaH264,
         Codificador::NvH264,
+        Codificador::NvAutoGpuH264,
         Codificador::QsvH264,
         Codificador::X264,
     ];
@@ -48,7 +62,9 @@ impl Codificador {
             Codificador::VaH264 => "vah264enc",
             Codificador::VaH264Lp => "vah264lpenc",
             Codificador::VaapiH264 => "vaapih264enc",
+            Codificador::NvCudaH264 => "nvcudah264enc",
             Codificador::NvH264 => "nvh264enc",
+            Codificador::NvAutoGpuH264 => "nvautogpuh264enc",
             Codificador::QsvH264 => "qsvh264enc",
             Codificador::X264 => "x264enc",
         }
@@ -103,7 +119,7 @@ impl Codificador {
                 ("max-bframes", v(&["0"])),
                 ("tune", v(&["low-power", "none"])),
             ],
-            Codificador::NvH264 => vec![
+            Codificador::NvCudaH264 | Codificador::NvH264 | Codificador::NvAutoGpuH264 => vec![
                 ("preset", v(&["p1", "low-latency-hp", "low-latency"])),
                 ("tune", v(&["ultra-low-latency", "low-latency"])),
                 ("rc-mode", v(&["cbr", "cbr-ld-hq"])),

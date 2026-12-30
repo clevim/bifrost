@@ -29,7 +29,8 @@ opções de linux-navegador:
   --sem-discord         com áudio de tudo: deixar o Discord de fora
   --microfone           mandar o microfone como segunda faixa
   --camera              câmera (portal Camera) em vez da tela
-  --codificador NOME    forçar vah264enc, vah264lpenc, vaapih264enc, nvh264enc, qsvh264enc ou x264enc
+  --codificador NOME    forçar vah264enc, vah264lpenc, vaapih264enc, nvcudah264enc, nvh264enc,
+                        nvautogpuh264enc, qsvh264enc ou x264enc
   --bitrate KBPS        bitrate inicial do vídeo (padrão 6000)
   --porta N             porta HTTP em 127.0.0.1 (padrão 8640)
   --udp IP              IP do socket WebRTC (padrão: IP da rede local)

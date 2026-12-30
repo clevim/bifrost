@@ -88,7 +88,8 @@ jobs:
           cd ferramentas
           wget -q https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
           wget -q https://raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gstreamer/master/linuxdeploy-plugin-gstreamer.sh
-          chmod +x linuxdeploy-x86_64.AppImage linuxdeploy-plugin-gstreamer.sh
+          wget -q https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x linuxdeploy-x86_64.AppImage linuxdeploy-plugin-gstreamer.sh appimagetool-x86_64.AppImage
           cd ..
           R=target/release
           mkdir -p AppDir/usr/bin AppDir/usr/share/doc/bifrost
@@ -106,11 +107,17 @@ jobs:
             -d packaging/linux/bifrost.desktop \
             -i packaging/linux/bifrost.png \
             --custom-apprun packaging/linux/AppRun \
-            --plugin gstreamer \
-            --output appimage
+            --plugin gstreamer
+          # A libva tem que ser a do sistema: ela procura os drivers VA (Mesa, Intel) no
+          # caminho da distro que a compilou. A do Ubuntu procura em
+          # /usr/lib/x86_64-linux-gnu/dri, que não existe no Arch nem no Fedora, e um driver
+          # novo do sistema pode não abrir numa libva mais velha. Sem a libva no pacote,
+          # o plugin va usa a do sistema; sem libva no sistema, ele só não carrega e o app
+          # usa outro codificador.
+          rm -f AppDir/usr/lib/libva.so* AppDir/usr/lib/libva-*.so*
+          if ls AppDir/usr/lib | grep -q '^libva'; then echo "libva ainda no AppDir"; exit 1; fi
           mkdir -p dist
-          # O nome sai do Name= do .desktop ("Bifröst"), então pegar qualquer .AppImage gerado.
-          mv ./*.AppImage dist/Bifrost-x86_64.AppImage
+          ./ferramentas/appimagetool-x86_64.AppImage --no-appstream AppDir dist/Bifrost-x86_64.AppImage
       - uses: actions/upload-artifact@v4
         with:
           name: bifrost-linux
