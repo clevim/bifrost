@@ -61,8 +61,11 @@ jobs:
       - name: Compilar o PipeWire novo
         if: steps.pw-cache.outputs.cache-hit != 'true'
         run: |
-          curl -fsSL "https://gitlab.freedesktop.org/pipewire/pipewire/-/archive/${PIPEWIRE_NOVO}/pipewire-${PIPEWIRE_NOVO}.tar.gz" \
-            | tar -xz -C /tmp
+          # Espelho oficial no GitHub: o gitlab.freedesktop.org responde aos robôs do CI
+          # com uma página de verificação em vez do arquivo.
+          curl -fsSL -o /tmp/pipewire.tar.gz \
+            "https://github.com/PipeWire/pipewire/archive/refs/tags/${PIPEWIRE_NOVO}.tar.gz"
+          tar -xzf /tmp/pipewire.tar.gz -C /tmp
           cd /tmp/pipewire-${PIPEWIRE_NOVO}
           meson setup build --prefix="$HOME/pipewire-${PIPEWIRE_NOVO}" --buildtype=release \
             -Dauto_features=disabled -Dsession-managers=[] -Dexamples=disabled -Dtests=disabled \
