@@ -1,7 +1,7 @@
 # Pacote do Bifrost v2 para Arch/CachyOS, montado a partir do código deste repositório.
 # No CI: `makepkg -f` dentro de packaging/arch (o código fica dois níveis acima).
 pkgname=bifrost
-pkgver=0.2.1
+pkgver=0.2.3
 pkgrel=1
 pkgdesc="Bifröst: transmita a tela, o som dos programas e a câmera, e assista quem está no ar"
 arch=('x86_64')
