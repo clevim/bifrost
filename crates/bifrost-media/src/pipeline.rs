@@ -388,28 +388,43 @@ impl Pipeline {
                     "videotestsrc name=fonte_video is-live=true pattern={padrao} ! \
                      video/x-raw,width={largura},height={altura},framerate={fps}/1"
                 ),
-                // Sem DMA-BUF: o filtro `video/x-raw` (sem "memory:DMABuf") força memória comum.
+                // Sem DMA-BUF (ou com codificador que converte na CPU, ex. NVENC/x264):
+                // o filtro `video/x-raw` (sem "memory:DMABuf") força memória comum.
+                // Fixar `pixel-aspect-ratio=1/1` evita que o GStreamer escolha o mínimo da
+                // faixa do PipeWire (`1/2147483647`), que causa overflow de inteiro no
+                // `videoscale` do ramo local e SAR quebrado no H.264.
                 #[cfg(unix)]
-                FonteVideo::PipeWire { .. } if cfg.dmabuf => "pipewiresrc name=fonte_video".into(),
+                FonteVideo::PipeWire { .. } if cfg.dmabuf && cod.aceita_dmabuf() => {
+                    "pipewiresrc name=fonte_video".into()
+                }
                 #[cfg(unix)]
-                FonteVideo::PipeWire { .. } => "pipewiresrc name=fonte_video ! video/x-raw".into(),
+                FonteVideo::PipeWire { .. } => {
+                    "pipewiresrc name=fonte_video ! video/x-raw,pixel-aspect-ratio=1/1".into()
+                }
                 FonteVideo::V4l2 { dispositivo } => {
                     format!("v4l2src name=fonte_video device=\"{dispositivo}\" ! videoconvert")
                 }
             };
             // Cada ramo do tee precisa da sua fila: sem ela, o primeiro ramo segura o fio
-            // do tee (o codificador acumula quadros, o appsink espera) e o outro nunca
-            // recebe nada (a pipeline nem sai de PAUSED). A do codificador é igual à de
-            // antes da conversão: curta e descartando, nunca acumula atraso.
-            let (tee, local) = match &cfg.local {
-                Some(l) => (
+            // do tee e o outro nunca recebe nada (a pipeline nem sai de PAUSED).
+            // Em codificadores em memória comum (NVENC/x264), o tee fica ANTES da conversão
+            // para NV12/I420: assim a prévia local ("Sua tela") preserva cor 4:4:4 nítida
+            // sem passar pelo subsampling 4:2:0. Em VA (DMA-BUF), fica depois do vapostproc.
+            let (antes_conv, depois_conv, local) = match &cfg.local {
+                Some(l) if cod.aceita_dmabuf() => (
+                    "",
                     " ! tee name=tee_video ! queue max-size-buffers=2 leaky=downstream",
                     ramo_local(cod, l),
                 ),
-                None => ("", String::new()),
+                Some(l) => (
+                    " ! tee name=tee_video ! queue max-size-buffers=2 leaky=downstream",
+                    "",
+                    ramo_local(cod, l),
+                ),
+                None => ("", "", String::new()),
             };
             partes.push(format!(
-                "{fonte} ! identity name=filtro_video silent=true ! queue max-size-buffers=2 leaky=downstream ! {}{tee} ! \
+                "{fonte} ! identity name=filtro_video silent=true ! queue max-size-buffers=2 leaky=downstream{antes_conv} ! {}{depois_conv} ! \
                  {} name=codificador ! h264parse config-interval=-1 ! \
                  video/x-h264,stream-format=byte-stream,alignment=au ! \
                  appsink name=saida_video sync=false emit-signals=false enable-last-sample=false max-buffers=8 drop=false{local}",
@@ -472,6 +487,12 @@ impl Pipeline {
                     definir(&src, "target-object", &no.to_string());
                 }
                 definir(&src, "always-copy", "false");
+                // No PipeWire 1.0 (Ubuntu 24.04 / AppImage) `min-buffers` começa em 8, mas
+                // o KWin 6 (Plasma 6) oferece no máximo 4 buffers (`[2, 4]`), e o PipeWire
+                // recusa a alocação com EINVAL ("error alloc buffers: Argumento inválido").
+                // Pedir `min-buffers=1` (o novo padrão do PipeWire >= 1.2) faz a interseção
+                // funcionar em qualquer compositor.
+                definir(&src, "min-buffers", "1");
                 // Reenvia o último quadro se o compositor ficar quieto (o "nada mudou").
                 definir(&src, "keepalive-time", &cfg.manter_vivo.to_string());
                 fd_guardado = Some(fd);
@@ -625,9 +646,22 @@ impl Pipeline {
             );
         }
 
-        pipeline
-            .set_state(gst::State::Playing)
-            .map_err(|e| Erro::Gst(format!("não foi para PLAYING: {e}")))?;
+        if let Err(e) = pipeline.set_state(gst::State::Playing) {
+            // Sem levar para NULL antes de soltar a pipeline, o GStreamer despeja
+            // GStreamer-CRITICAL para cada elemento preso em READY e vaza as threads.
+            parar.store(true, Ordering::Relaxed);
+            let _ = pipeline.set_state(gst::State::Null);
+            for t in threads {
+                let _ = t.join();
+            }
+            let detalhe = erro
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .map(|m| format!(" ({m})"))
+                .unwrap_or_default();
+            return Err(Erro::Gst(format!("não foi para PLAYING: {e}{detalhe}")));
+        }
 
         let interno = Arc::new(Interno {
             pipeline,
@@ -689,10 +723,11 @@ fn ramo_local(cod: Codificador, l: &RamoLocal) -> String {
     let existe = |f: &str| gst::ElementFactory::find(f).is_some();
     // Na memória VA (vah264enc/vaapih264enc), a redução e a cópia para a memória comum
     // ficam na GPU, no mesmo elemento que a conversão do codificador usa.
+    // Na CPU (`videoscale`), `method=3` (lanczos) mantém textos nítidos na prévia.
     let reduzir = match cod {
         Codificador::VaH264 | Codificador::VaH264Lp if existe("vapostproc") => "vapostproc",
         Codificador::VaapiH264 if existe("vaapipostproc") => "vaapipostproc",
-        _ => "videoscale",
+        _ => "videoscale method=lanczos",
     };
     format!(
         "  tee_video. ! queue name=fila_local max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! \

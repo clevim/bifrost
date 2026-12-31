@@ -300,7 +300,8 @@ async fn rotas_quatro_diretos_e_repasse() {
         m,
         DoServidor::NoAr {
             emissor: id_e2,
-            nome: "e2".into()
+            nome: "e2".into(),
+            camera: false,
         }
     );
     let m = vs[0]
@@ -341,7 +342,8 @@ async fn varios_emissores_na_mesma_sala() {
     let msgs = v.drenar(Duration::from_millis(300)).await;
     assert!(msgs.contains(&DoServidor::NoAr {
         emissor: id_a,
-        nome: "Ana".into()
+        nome: "Ana".into(),
+        camera: false,
     }));
     assert!(msgs.contains(&DoServidor::RotaDe {
         emissor: id_a,
@@ -353,7 +355,8 @@ async fn varios_emissores_na_mesma_sala() {
     let msgs = v.drenar(Duration::from_millis(300)).await;
     assert!(msgs.contains(&DoServidor::NoAr {
         emissor: id_b,
-        nome: "Bia".into()
+        nome: "Bia".into(),
+        camera: false,
     }));
     assert!(msgs.iter().any(
         |m| matches!(m, DoServidor::RotaDe { emissor, rota: Rota::Direto, .. } if *emissor == id_b)
@@ -431,7 +434,8 @@ async fn varios_emissores_na_mesma_sala() {
         no_ar,
         vec![&DoServidor::NoAr {
             emissor: id_b,
-            nome: "Bia".into()
+            nome: "Bia".into(),
+            camera: false,
         }]
     );
     s.parar().await;

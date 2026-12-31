@@ -90,6 +90,7 @@ async fn soltar_ou_sair_nao_deixa_queda_no_servidor() {
             nome: nome.into(),
             upload_kbps: None,
             ajuda_transmitir: false,
+            camera: false,
         },
         reconectar: true,
     };

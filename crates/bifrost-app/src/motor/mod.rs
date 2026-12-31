@@ -100,7 +100,7 @@ pub struct ProgramaSom {
     pub midia: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Fonte {
     Tela,
     Camera,
@@ -119,7 +119,7 @@ pub struct PedidoTransmissao {
 #[derive(Debug)]
 pub enum Comando {
     Transmitir(PedidoTransmissao),
-    PararTransmissao,
+    PararTransmissao(Fonte),
     Programas(Vec<String>),
     Silenciar(bool),
     Conteudo(Conteudo),
@@ -158,11 +158,12 @@ pub enum Evento {
     NoAr {
         emissor: PeerId,
         nome: String,
+        camera: bool,
     },
     ForaDoAr {
         emissor: PeerId,
     },
-    Transmissao(EventoTransmissao),
+    Transmissao(Fonte, EventoTransmissao),
     /// Nível do seu som (0..1), ~15 por segundo enquanto no ar.
     VuEu(f32),
     Tile {
@@ -218,8 +219,8 @@ pub enum EventoTile {
     Erro(String),
 }
 
-/// O que a própria pessoa vê de si: a câmera (espelhada) ou a própria transmissão, num
-/// tile junto com os de quem ela assiste, como no Discord.
+/// O que a própria pessoa vê de si: a câmera (espelhada) e/ou a própria tela, num
+/// tile junto com os de quem ela assiste (e ambos podem ficar no ar ao mesmo tempo).
 ///
 /// Os quadros vêm de um ramo do `tee` da pipeline de envio (o mesmo quadro que vai para o
 /// codificador, reduzido), sem rede e sem codificar de novo. Desligado, o ramo descarta
@@ -228,9 +229,11 @@ pub enum EventoTile {
 /// tela que está sendo compartilhada vira um túnel de espelhos).
 #[derive(Debug)]
 pub struct Propria {
-    atual: Mutex<Option<VistaPropria>>,
-    /// O que o ramo da pipeline lê a cada quadro.
-    ligado: Arc<AtomicBool>,
+    tela: Mutex<Option<VistaPropria>>,
+    camera: Mutex<Option<VistaPropria>>,
+    /// O que o ramo da pipeline de cada fonte lê a cada quadro.
+    ligado_tela: Arc<AtomicBool>,
+    ligado_camera: Arc<AtomicBool>,
     ver_camera: AtomicBool,
     ver_tela: AtomicBool,
 }
@@ -248,8 +251,10 @@ pub struct VistaPropria {
 impl Default for Propria {
     fn default() -> Self {
         Self {
-            atual: Mutex::new(None),
-            ligado: Arc::new(AtomicBool::new(false)),
+            tela: Mutex::new(None),
+            camera: Mutex::new(None),
+            ligado_tela: Arc::new(AtomicBool::new(false)),
+            ligado_camera: Arc::new(AtomicBool::new(false)),
             ver_camera: AtomicBool::new(true),
             ver_tela: AtomicBool::new(false),
         }
@@ -259,64 +264,67 @@ impl Default for Propria {
 // Só o motor do Linux transmite por enquanto.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl Propria {
-    fn escolha(&self, camera: bool) -> &AtomicBool {
-        if camera {
-            &self.ver_camera
-        } else {
-            &self.ver_tela
+    fn slot(&self, fonte: Fonte) -> (&Mutex<Option<VistaPropria>>, &Arc<AtomicBool>, &AtomicBool) {
+        match fonte {
+            Fonte::Tela => (&self.tela, &self.ligado_tela, &self.ver_tela),
+            Fonte::Camera => (&self.camera, &self.ligado_camera, &self.ver_camera),
         }
     }
 
     /// Uma transmissão começou: painel novo e a chave que o ramo local da pipeline lê.
-    pub fn abrir(&self, camera: bool) -> (Arc<Painel>, Arc<AtomicBool>) {
+    pub fn abrir(&self, fonte: Fonte) -> (Arc<Painel>, Arc<AtomicBool>) {
+        let (atual, ligado, escolha) = self.slot(fonte);
         let painel = Painel::novo();
-        self.ligado.store(
-            self.escolha(camera).load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        if let Ok(mut s) = self.atual.lock() {
+        ligado.store(escolha.load(Ordering::Relaxed), Ordering::Relaxed);
+        if let Ok(mut s) = atual.lock() {
             *s = Some(VistaPropria {
                 painel: painel.clone(),
                 desde: Instant::now(),
-                camera,
+                camera: fonte == Fonte::Camera,
             });
         }
-        (painel, self.ligado.clone())
+        (painel, ligado.clone())
     }
 
-    /// A transmissão acabou.
-    pub fn fechar(&self) {
-        self.ligado.store(false, Ordering::Relaxed);
-        if let Ok(mut s) = self.atual.lock() {
+    /// A transmissão dessa fonte acabou.
+    pub fn fechar(&self, fonte: Fonte) {
+        let (atual, ligado, _) = self.slot(fonte);
+        ligado.store(false, Ordering::Relaxed);
+        if let Ok(mut s) = atual.lock() {
             *s = None;
         }
     }
 
-    /// A vista, se há transmissão e a pessoa quer ver.
-    pub fn visivel(&self) -> Option<VistaPropria> {
-        let v = self.atual.lock().ok()?.clone()?;
-        self.ligado.load(Ordering::Relaxed).then_some(v)
+    /// A vista de uma fonte, se ela está no ar e a pessoa quer ver.
+    pub fn visivel(&self, fonte: Fonte) -> Option<VistaPropria> {
+        let (atual, ligado, _) = self.slot(fonte);
+        let v = atual.lock().ok()?.clone()?;
+        ligado.load(Ordering::Relaxed).then_some(v)
     }
 
-    /// Há transmissão (com ou sem a vista ligada)? E de câmera?
-    pub fn transmitindo(&self) -> Option<bool> {
-        self.atual.lock().ok()?.as_ref().map(|v| v.camera)
+    /// Esta fonte está transmitindo (com ou sem vista ligada)?
+    pub fn transmitindo(&self, fonte: Fonte) -> bool {
+        let (atual, _, _) = self.slot(fonte);
+        atual.lock().ok().is_some_and(|s| s.is_some())
     }
 
-    /// Liga ou desliga a vista da transmissão atual (e guarda para a próxima da mesma fonte).
-    pub fn mostrar(&self, ver: bool) {
-        let camera = self.transmitindo();
-        if let Some(c) = camera {
-            self.escolha(c).store(ver, Ordering::Relaxed);
-            self.ligado.store(ver, Ordering::Relaxed);
+    /// Liga ou desliga a vista da fonte (e guarda para a próxima transmissão).
+    pub fn mostrar(&self, fonte: Fonte, ver: bool) {
+        let (atual, ligado, escolha) = self.slot(fonte);
+        escolha.store(ver, Ordering::Relaxed);
+        if self.transmitindo(fonte) {
+            ligado.store(ver, Ordering::Relaxed);
             log::info!(
                 "vista própria ({}): {}",
-                if c { "câmera" } else { "tela" },
+                if fonte == Fonte::Camera {
+                    "câmera"
+                } else {
+                    "tela"
+                },
                 if ver { "ligada" } else { "desligada" }
             );
             if ver {
-                // Volta com a animação de entrada.
-                if let Ok(mut s) = self.atual.lock() {
+                if let Ok(mut s) = atual.lock() {
                     if let Some(v) = s.as_mut() {
                         v.desde = Instant::now();
                     }
@@ -353,19 +361,19 @@ impl Motor {
         let _ = self.cmd.send(c);
     }
 
-    /// O tile próprio (sua câmera ou sua tela), se você está no ar e quer ver.
-    pub fn vista_propria(&self) -> Option<VistaPropria> {
-        self.propria.visivel()
+    /// O tile próprio de uma fonte (sua tela ou sua câmera), se no ar e visível.
+    pub fn vista_propria(&self, fonte: Fonte) -> Option<VistaPropria> {
+        self.propria.visivel(fonte)
     }
 
-    /// `Some(camera)` enquanto você transmite, para o botão de ver/esconder.
-    pub fn transmitindo(&self) -> Option<bool> {
-        self.propria.transmitindo()
+    /// Esta fonte está no ar?
+    pub fn transmitindo(&self, fonte: Fonte) -> bool {
+        self.propria.transmitindo(fonte)
     }
 
     /// Ver ou esconder o tile próprio (vale na hora, sem passar pelo laço do motor).
-    pub fn mostrar_propria(&self, ver: bool) {
-        self.propria.mostrar(ver);
+    pub fn mostrar_propria(&self, fonte: Fonte, ver: bool) {
+        self.propria.mostrar(fonte, ver);
     }
 }
 

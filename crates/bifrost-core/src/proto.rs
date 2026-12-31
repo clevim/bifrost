@@ -48,6 +48,9 @@ pub enum DoCliente {
         ajuda_transmitir: bool,
         /// Cliente é app nativo (true) ou navegador (false).
         nativo: bool,
+        /// Emissor: transmissão de câmera (false ou ausente = tela).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        camera: bool,
     },
     /// SDP para outro participante (ou `None` = para o repasse).
     Sdp { para: Option<PeerId>, sdp: String },
@@ -93,7 +96,12 @@ pub enum DoServidor {
     Pong,
     /// Uma transmissão entrou no ar na sala (um emissor conectou). Quem entra na
     /// sala recebe um destes para cada transmissão que já está no ar.
-    NoAr { emissor: PeerId, nome: String },
+    NoAr {
+        emissor: PeerId,
+        nome: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        camera: bool,
+    },
     /// A transmissão de `emissor` saiu do ar.
     ForaDoAr { emissor: PeerId },
     /// Rota da mídia de UM emissor até este espectador (uma por transmissão no ar).
@@ -157,6 +165,7 @@ mod testes {
             upload_kbps: Some(20_000),
             ajuda_transmitir: true,
             nativo: false,
+            camera: false,
         };
         let s = serde_json::to_string(&m).unwrap();
         assert!(s.starts_with(r#"{"t":"entrar""#));
@@ -168,8 +177,13 @@ mod testes {
 
     #[test]
     fn varios_emissores_json() {
-        let m = DoServidor::NoAr { emissor: 7, nome: "Ana".into() };
+        let m = DoServidor::NoAr { emissor: 7, nome: "Ana".into(), camera: false };
         assert_eq!(serde_json::to_string(&m).unwrap(), r#"{"t":"no_ar","emissor":7,"nome":"Ana"}"#);
+        let cam = DoServidor::NoAr { emissor: 8, nome: "Ana".into(), camera: true };
+        assert_eq!(
+            serde_json::to_string(&cam).unwrap(),
+            r#"{"t":"no_ar","emissor":8,"nome":"Ana","camera":true}"#
+        );
         let m = DoServidor::ForaDoAr { emissor: 7 };
         assert_eq!(serde_json::to_string(&m).unwrap(), r#"{"t":"fora_do_ar","emissor":7}"#);
         let m = DoServidor::RotaDe { emissor: 7, rota: Rota::Direto, reserva: None };
@@ -203,7 +217,7 @@ mod testes {
             DoServidor::Pong,
             DoServidor::Saiu { quem: 1 },
             DoServidor::ForaDoAr { emissor: 1 },
-            DoServidor::NoAr { emissor: 1, nome: String::new() },
+            DoServidor::NoAr { emissor: 1, nome: String::new(), camera: false },
             DoServidor::Filhos { filhos: vec![] },
             DoServidor::PedirChave { de: 1 },
             DoServidor::Recusado { motivo: String::new() },

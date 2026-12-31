@@ -1,8 +1,9 @@
 //! Bifröst: transmita a tela, o som dos programas e a câmera, e assista quem está no ar.
 //!
-//! A interface segue a página web de hoje (docs/referencia-web-v1.md): cabeçalho com a
-//! logo e as medidas, faixa do espectro, menu de 300 px ("Sua tela", "Ao vivo", "Na
-//! sala") e o palco (grafo sobre as partículas, ou as telas assistidas).
+//! Sem sidebar fixa: o palco é o espaço inteiro com partículas na GPU e o grafo vivo.
+//! Clicar no seu nó abre o menu radial; cada tela ou câmera gera um satélite ligado ao nó;
+//! assistir liga os nós por partículas; e qualquer transmissão ou câmera pode ser solta
+//! (detach) numa janela própria.
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
@@ -33,7 +34,7 @@ use motor::{
     Comando, Destino, Evento, EventoTile, EventoTransmissao, Fonte, Motor, PedidoTransmissao,
     SalaNova,
 };
-use sala::{Conexao, EstadoEu, EstadoTile, Pessoa, Sala, Tile, Transmissao};
+use sala::{AlvoTile, Conexao, EstadoEu, EstadoTile, JanelaSolta, Pessoa, Sala, Tile, Transmissao};
 
 /// Instrument Sans (OFL, google/fonts), instâncias estáticas 400/500/600/700 tiradas da
 /// fonte variável oficial: o cosmic-text não aplica o eixo `wght` na medida das letras.
@@ -55,9 +56,9 @@ fn main() -> iced::Result {
             ),
     )
     .init();
-    iced::application(App::novo, App::update, App::view)
+    iced::daemon(App::novo, App::update, App::view)
         .title(App::titulo)
-        .theme(|_: &App| tema::tema())
+        .theme(|_: &App, _| tema::tema())
         .subscription(App::subscription)
         .font(FONTES[0])
         .font(FONTES[1])
@@ -65,15 +66,6 @@ fn main() -> iced::Result {
         .font(FONTES[3])
         .default_font(tema::FONTE)
         .antialiasing(true)
-        .window(window::Settings {
-            size: Size::new(1280.0, 800.0),
-            min_size: Some(Size::new(880.0, 560.0)),
-            icon: icone_da_janela(),
-            // Sem isto o iced fecha a janela sozinho e o CloseRequested nunca chega:
-            // o app saía sem se despedir do servidor (que registrava a queda).
-            exit_on_close_request: false,
-            ..Default::default()
-        })
         .run()
 }
 
@@ -113,12 +105,12 @@ pub struct App {
     pub agora: Instant,
     pub aberto: Instant,
     pub reduzir: bool,
-    pub janela: Option<window::Id>,
+    pub janela: window::Id,
     pub focada: bool,
-    /// Fechando a janela: espera o motor parar antes de fechar.
-    pub fechando: Option<window::Id>,
-    /// Janela minimizada (só o X11 e o Windows contam; no Wayland o compositor já para
-    /// de mandar quadros para uma janela que não aparece). Perder o foco não pausa nada.
+    /// Fechando a janela principal: espera o motor parar antes de encerrar.
+    pub fechando: bool,
+    /// Janela principal minimizada (só o X11 e o Windows contam; no Wayland o compositor
+    /// já para de mandar quadros para uma janela que não aparece).
     pub minimizada: bool,
     /// O sistema sabe dizer se a janela está minimizada? (No Wayland, não.)
     pub sabe_minimizada: bool,
@@ -131,6 +123,7 @@ pub struct App {
 pub enum Message {
     Quadro(Instant),
     Janela(window::Id, window::Event),
+    JanelaAberta(window::Id),
     ConferirMinimizada,
     Minimizada(Option<bool>),
     MenosMovimento(bool),
@@ -151,13 +144,18 @@ pub enum Message {
     // sala
     Motor(Evento),
     MotorParou,
-    /// O limite de espera para fechar a janela passou.
-    FecharJa(window::Id),
+    /// O limite de espera para fechar o app passou.
+    FecharJa,
     Compartilhar(Fonte),
-    PararCompartilhar,
-    /// Ver ou esconder o seu tile (sua câmera / sua tela).
-    VerPropria(bool),
+    PararCompartilhar(Fonte),
+    AlternarCompartilhar(Fonte),
+    /// Ver ou esconder o seu tile (sua tela / sua câmera).
+    VerPropria(Fonte, bool),
+    AlternarPropria(Fonte),
     Silenciar,
+    AlternarAjustes,
+    AlternarVerGrafo,
+    AlternarTiraCameras,
     AbrirProgramas,
     Programas(Result<Vec<motor::ProgramaSom>, String>),
     AtualizarProgramas,
@@ -166,12 +164,18 @@ pub enum Message {
     Conteudo(Conteudo),
     AbrirQualidades,
     Qualidade(Qualidade),
-    RecolherTela,
-    RecolherAoVivo,
     Assistir(motor::PeerId),
     Fechar(motor::PeerId),
-    Destacar(motor::PeerId),
-    TelaCheia(motor::PeerId),
+    Destacar(AlvoTile),
+    TelaCheia(AlvoTile),
+    /// Soltar (detach) uma live ou câmera em uma janela separada.
+    Soltar(AlvoTile),
+    /// Reacoplar a janela destacada de volta na janela principal.
+    Acoplar(window::Id),
+    /// Fixar janela destacada sempre no topo (PiP).
+    FixarJanela(window::Id),
+    /// Tela cheia de uma janela destacada.
+    TelaCheiaJanela(window::Id),
     Volume(motor::PeerId, f32),
     Mudo(motor::PeerId),
     Solo(motor::PeerId),
@@ -188,6 +192,11 @@ impl From<grafo::Acao> for Message {
     fn from(a: grafo::Acao) -> Self {
         match a {
             grafo::Acao::Assistir(e) => Message::Assistir(e),
+            grafo::Acao::AlternarPropria(f) => Message::AlternarPropria(f),
+            grafo::Acao::AlternarCompartilhar(f) => Message::AlternarCompartilhar(f),
+            grafo::Acao::Silenciar => Message::Silenciar,
+            grafo::Acao::Ajustes => Message::AlternarAjustes,
+            grafo::Acao::Convidar => Message::Convidar,
         }
     }
 }
@@ -204,15 +213,31 @@ impl App {
             ..Default::default()
         };
         let reduzir = cfg.reduzir_movimento;
+        let (janela, abrir) = window::open(window::Settings {
+            size: Size::new(1280.0, 800.0),
+            min_size: Some(Size::new(760.0, 520.0)),
+            icon: icone_da_janela(),
+            // Deve corresponder ao StartupWMClass/ícone do arquivo .desktop para que
+            // Wayland e X11 agrupem a janela com o ícone correto na barra de tarefas.
+            #[cfg(target_os = "linux")]
+            platform_specific: window::settings::PlatformSpecific {
+                application_id: "bifrost".into(),
+                ..Default::default()
+            },
+            // Sem isto o iced fecha a janela sozinho e o CloseRequested nunca chega:
+            // o app saía sem se despedir do servidor (que registrava a queda).
+            exit_on_close_request: false,
+            ..Default::default()
+        });
         let app = App {
             cfg,
             tela: Tela::Entrada(entrada),
             agora,
             aberto: agora,
             reduzir,
-            janela: None,
+            janela,
             focada: true,
-            fechando: None,
+            fechando: false,
             minimizada: false,
             sabe_minimizada: true,
             aviso: None,
@@ -226,15 +251,41 @@ impl App {
             },
             Message::MenosMovimento,
         );
-        (app, sistema)
+        (
+            app,
+            Task::batch([abrir.map(Message::JanelaAberta), sistema]),
+        )
     }
 
-    fn titulo(&self) -> String {
-        match &self.tela {
-            Tela::Sala(s) if s.eu.no_ar() => "Bifröst · no ar".into(),
-            Tela::Sala(_) => "Bifröst · na sala".into(),
-            Tela::Entrada(_) => "Bifröst".into(),
+    fn titulo(&self, id: window::Id) -> String {
+        if id == self.janela {
+            return match &self.tela {
+                Tela::Sala(s) if s.eu.no_ar() => "Bifröst · no ar".into(),
+                Tela::Sala(_) => "Bifröst · na sala".into(),
+                Tela::Entrada(_) => "Bifröst".into(),
+            };
         }
+        if let Tela::Sala(s) = &self.tela {
+            if let Some(j) = s.soltas.get(&id) {
+                return match j.alvo {
+                    AlvoTile::Propria(Fonte::Tela) => "Bifröst · Sua tela".into(),
+                    AlvoTile::Propria(Fonte::Camera) => "Bifröst · Sua câmera".into(),
+                    AlvoTile::Remoto(emissor) => {
+                        let nome = s
+                            .no_ar
+                            .get(&emissor)
+                            .map(|t| t.nome.as_str())
+                            .unwrap_or("Transmissão");
+                        if s.eh_camera(emissor) {
+                            format!("Bifröst · {nome} (câmera)")
+                        } else {
+                            format!("Bifröst · {nome}")
+                        }
+                    }
+                };
+            }
+        }
+        "Bifröst".into()
     }
 
     fn salvar_cfg(&self) {
@@ -262,8 +313,6 @@ impl App {
             Tela::Sala(s) => {
                 s.ar_mudou.is_some_and(|i| recente(i, 0.9))
                     || s.pessoas.values().any(|p| recente(p.chegou, 0.5))
-                    // a linha nova de "Ao vivo" aparece com o relógio da interface
-                    // (`agora`): sem quadros, ficaria transparente até a próxima mensagem
                     || s.no_ar.values().any(|t| recente(t.desde, 0.5))
                     || s.link_copiado.is_some_and(|i| recente(i, 0.4))
             }
@@ -284,14 +333,13 @@ impl App {
         if self.animando() {
             subs.push(window::frames().map(Message::Quadro));
         }
-        // sem foco, confere de vez em quando se a janela foi minimizada (ou voltou)
         if !self.focada && self.sabe_minimizada {
             subs.push(
                 iced::time::every(Duration::from_secs(1)).map(|_| Message::ConferirMinimizada),
             );
         }
         if let Tela::Sala(s) = &self.tela {
-            if s.programas_abertos {
+            if s.ajustes_abertos && s.programas_abertos {
                 subs.push(
                     iced::time::every(Duration::from_secs(4)).map(|_| Message::AtualizarProgramas),
                 );
@@ -300,8 +348,6 @@ impl App {
         if self.aviso.is_some() {
             subs.push(iced::time::every(Duration::from_millis(500)).map(Message::Quadro));
         }
-        // "Link copiado" volta a "Convidar" sozinho em 2 s, também com "reduzir movimento"
-        // (sem mensagem nenhuma, a interface não seria reconstruída e o rótulo ficaria)
         if let Tela::Sala(s) = &self.tela {
             if s.link_copiado
                 .is_some_and(|i| movimento::decorrido(i, self.agora) < 2.0)
@@ -325,7 +371,6 @@ impl App {
 
     fn atualizar(&mut self, m: Message) -> Task<Message> {
         self.agora = Instant::now();
-        // aviso some em 8 s, como na web
         if self
             .aviso
             .as_ref()
@@ -341,8 +386,16 @@ impl App {
                 }
                 Task::none()
             }
+            Message::JanelaAberta(_) => Task::none(),
             Message::Janela(id, e) => {
-                self.janela = Some(id);
+                if id != self.janela {
+                    // Janela destacada (pop-out): fechar no X reacopla na janela principal
+                    // sem encerrar a transmissão.
+                    if matches!(e, window::Event::CloseRequested) {
+                        return self.acoplar_janela(id);
+                    }
+                    return Task::none();
+                }
                 match e {
                     window::Event::Focused => {
                         self.focada = true;
@@ -352,21 +405,16 @@ impl App {
                         self.focada = false;
                         return window::is_minimized(id).map(Message::Minimizada);
                     }
-                    // o Windows avisa a minimização com tamanho zero
                     window::Event::Resized(t) => {
                         self.minimizada = t.width < 1.0 || t.height < 1.0;
                     }
-                    window::Event::CloseRequested => return self.fechar_tudo(id),
+                    window::Event::CloseRequested => return self.fechar_tudo(),
                     _ => {}
                 }
                 Task::none()
             }
-            Message::ConferirMinimizada => match self.janela {
-                Some(id) => window::is_minimized(id).map(Message::Minimizada),
-                None => Task::none(),
-            },
+            Message::ConferirMinimizada => window::is_minimized(self.janela).map(Message::Minimizada),
             Message::Minimizada(m) => {
-                // `None`: o sistema não sabe dizer (Wayland); fica como estava
                 match m {
                     Some(m) => self.minimizada = m,
                     None => self.sabe_minimizada = false,
@@ -384,13 +432,37 @@ impl App {
             Message::Esc => {
                 if let Tela::Sala(s) = &mut self.tela {
                     if s.cheia.take().is_some() {
-                        return self.modo_janela(window::Mode::Windowed);
+                        return window::set_mode(self.janela, window::Mode::Windowed);
+                    }
+                    // Se alguma janela solta estiver em tela cheia, sai dela.
+                    let soltas_cheias: Vec<window::Id> = s
+                        .soltas
+                        .iter_mut()
+                        .filter_map(|(wid, j)| {
+                            if j.cheia {
+                                j.cheia = false;
+                                Some(*wid)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    if !soltas_cheias.is_empty() {
+                        return Task::batch(
+                            soltas_cheias
+                                .into_iter()
+                                .map(|wid| window::set_mode(wid, window::Mode::Windowed)),
+                        );
                     }
                     if s.editando_nome.take().is_some() {
                         return Task::none();
                     }
-                    s.programas_abertos = false;
-                    s.qualidades_abertas = false;
+                    if s.ajustes_abertos {
+                        s.ajustes_abertos = false;
+                        s.programas_abertos = false;
+                        s.qualidades_abertas = false;
+                        return Task::none();
+                    }
                 }
                 self.aviso = None;
                 Task::none()
@@ -437,23 +509,40 @@ impl App {
                 }),
             },
             Message::Motor(e) => self.evento(e),
-            Message::MotorParou => match self.fechando {
-                Some(id) => window::close(id),
-                None => Task::none(),
-            },
-            Message::FecharJa(id) => window::close(id),
+            Message::MotorParou => {
+                if self.fechando {
+                    iced::exit()
+                } else {
+                    Task::none()
+                }
+            }
+            Message::FecharJa => iced::exit(),
             Message::TrocarSala => {
+                let mut fechar_soltas = Vec::new();
                 if let Tela::Sala(s) = &mut self.tela {
                     s.motor.enviar(Comando::Sair);
+                    for (wid, _) in s.soltas.drain() {
+                        fechar_soltas.push(window::close(wid));
+                    }
                 }
                 let mut en = self.entrada_padrao();
                 en.colar.clear();
                 self.tela = Tela::Entrada(en);
                 self.aberto = self.agora;
-                self.modo_janela(window::Mode::Windowed)
+                fechar_soltas.push(window::set_mode(self.janela, window::Mode::Windowed));
+                Task::batch(fechar_soltas)
             }
             outra => self.na_sala(outra),
         }
+    }
+
+    fn acoplar_janela(&mut self, id: window::Id) -> Task<Message> {
+        if let Tela::Sala(s) = &mut self.tela {
+            if s.soltas.remove(&id).is_some() {
+                return window::close(id);
+            }
+        }
+        window::close(id)
     }
 
     fn entrada_padrao(&self) -> Entrada {
@@ -473,28 +562,26 @@ impl App {
         Task::none()
     }
 
-    /// Fecha a janela só depois que o motor parou a transmissão e saiu da sala (o
-    /// `MotorParou` chega quando o laço do motor termina), com um limite para não
-    /// prender a janela se algo travar.
-    fn fechar_tudo(&mut self, id: window::Id) -> Task<Message> {
-        let Tela::Sala(s) = &self.tela else {
-            return window::close(id);
+    /// Fecha tudo só depois que o motor parou as transmissões e saiu da sala.
+    fn fechar_tudo(&mut self) -> Task<Message> {
+        let Tela::Sala(s) = &mut self.tela else {
+            return iced::exit();
         };
-        if self.fechando.is_some() {
+        if self.fechando {
             return Task::none();
         }
-        self.fechando = Some(id);
+        self.fechando = true;
         s.motor.enviar(Comando::Sair);
-        Task::perform(tokio::time::sleep(Duration::from_secs(7)), move |_| {
-            Message::FecharJa(id)
-        })
-    }
-
-    fn modo_janela(&self, modo: window::Mode) -> Task<Message> {
-        match self.janela {
-            Some(id) => window::set_mode(id, modo),
-            None => Task::none(),
-        }
+        let mut tarefas: Vec<Task<Message>> = s
+            .soltas
+            .drain()
+            .map(|(wid, _)| window::close(wid))
+            .collect();
+        tarefas.push(Task::perform(
+            tokio::time::sleep(Duration::from_secs(7)),
+            |_| Message::FecharJa,
+        ));
+        Task::batch(tarefas)
     }
 
     /// Valida o formulário e guarda servidor, nome e Access.
@@ -642,10 +729,9 @@ impl App {
             }
             Evento::NaSala { voce } => {
                 s.con = Conexao::NaSala;
-                // reconexão = id novo: quem estava será anunciado de novo
                 if s.voce != Some(voce) {
                     s.pessoas.clear();
-                    s.no_ar.retain(|e, _| Some(*e) == s.eu.meu_emissor);
+                    s.no_ar.retain(|e, _| s.eu.eh_meu_emissor(*e));
                 }
                 s.voce = Some(voce);
                 s.pessoas.insert(
@@ -665,7 +751,7 @@ impl App {
             }
             Evento::Encerrado => {}
             Evento::Entrou { quem, nome, papel } => {
-                if Some(quem) != s.eu.meu_emissor {
+                if !s.eu.eh_meu_emissor(quem) {
                     s.pessoas.insert(
                         quem,
                         Pessoa {
@@ -679,27 +765,40 @@ impl App {
             Evento::Saiu { quem } => {
                 s.pessoas.remove(&quem);
             }
-            Evento::NoAr { emissor, nome } if Some(emissor) != s.eu.meu_emissor => {
+            Evento::NoAr {
+                emissor,
+                nome,
+                camera,
+            } if !s.eu.eh_meu_emissor(emissor) => {
                 s.no_ar.entry(emissor).or_insert(Transmissao {
                     nome,
                     desde: agora,
                     altura: None,
+                    camera,
                 });
             }
             Evento::ForaDoAr { emissor } => {
+                let alvo = AlvoTile::Remoto(emissor);
                 s.no_ar.remove(&emissor);
                 s.tiles.retain(|t| t.emissor != emissor);
-                if s.destaque == Some(emissor) {
+                if s.destaque == Some(alvo) {
                     s.destaque = None;
                 }
-                if s.cheia == Some(emissor) {
+                let mut tarefas = Vec::new();
+                if let Some(wid) = s.janela_de(alvo) {
+                    s.soltas.remove(&wid);
+                    tarefas.push(window::close(wid));
+                }
+                if s.cheia == Some(alvo) {
                     s.cheia = None;
-                    return self.modo_janela(window::Mode::Windowed);
+                    tarefas.push(window::set_mode(self.janela, window::Mode::Windowed));
+                }
+                if !tarefas.is_empty() {
+                    return Task::batch(tarefas);
                 }
             }
             Evento::NoAr { .. } => {}
             Evento::VuEu(n) => {
-                // sobe na hora, desce devagar
                 s.eu.vu = if n > s.eu.vu {
                     n
                 } else {
@@ -743,52 +842,87 @@ impl App {
                     }
                 }
             }
-            Evento::Transmissao(t) => return self.transmissao(t),
+            Evento::Transmissao(fonte, t) => return self.transmissao(fonte, t),
         }
         Task::none()
     }
 
-    fn transmissao(&mut self, t: EventoTransmissao) -> Task<Message> {
+    fn transmissao(&mut self, fonte: Fonte, t: EventoTransmissao) -> Task<Message> {
         let agora = self.agora;
         let Tela::Sala(s) = &mut self.tela else {
             return Task::none();
         };
+        let antes_no_ar = s.eu.no_ar();
         match t {
-            EventoTransmissao::Escolhendo(texto) => s.eu.estado = EstadoEu::Abrindo(texto),
+            EventoTransmissao::Escolhendo(texto) => {
+                s.eu.canal_mut(fonte).estado = EstadoEu::Abrindo(texto);
+            }
             EventoTransmissao::Iniciando => {
-                s.eu.estado = EstadoEu::Abrindo("Preparando a transmissão…")
+                s.eu.canal_mut(fonte).estado = EstadoEu::Abrindo("Preparando a transmissão…");
             }
             EventoTransmissao::NoAr { resolucao, som, .. } => {
-                s.eu.estado = EstadoEu::NoAr;
-                s.eu.erro = None;
-                s.eu.som = som;
-                s.eu.medidas = motor::Medidas {
+                let canal = s.eu.canal_mut(fonte);
+                canal.estado = EstadoEu::NoAr;
+                canal.erro = None;
+                canal.desde = Some(agora);
+                canal.medidas = motor::Medidas {
                     resolucao,
                     ..Default::default()
                 };
-                s.ar_mudou = Some(agora);
+                if fonte == Fonte::Tela {
+                    s.eu.som = som;
+                }
+                if !antes_no_ar {
+                    s.ar_mudou = Some(agora);
+                }
             }
             EventoTransmissao::MeuEmissor(id) => {
-                s.eu.meu_emissor = Some(id);
+                s.eu.canal_mut(fonte).meu_emissor = Some(id);
                 s.no_ar.remove(&id);
                 s.pessoas.remove(&id);
             }
-            EventoTransmissao::Medidas(m) => s.eu.medidas = m,
-            EventoTransmissao::Som(som) => s.eu.som = som,
+            EventoTransmissao::Medidas(m) => {
+                s.eu.canal_mut(fonte).medidas = m;
+            }
+            EventoTransmissao::Som(som) => {
+                if fonte == Fonte::Tela {
+                    s.eu.som = som;
+                }
+            }
             EventoTransmissao::Erro(e) => {
-                s.eu.erro = Some(e);
+                s.eu.canal_mut(fonte).erro = Some(e.clone());
+                self.avisar(e);
             }
             EventoTransmissao::Parou => {
-                let estava = s.eu.no_ar();
-                s.eu.estado = EstadoEu::Fora;
-                s.eu.medidas = motor::Medidas::default();
-                s.eu.vu = 0.0;
-                if let Some(id) = s.eu.meu_emissor.take() {
+                let canal = s.eu.canal_mut(fonte);
+                canal.estado = EstadoEu::Fora;
+                canal.medidas = motor::Medidas::default();
+                canal.desde = None;
+                if let Some(id) = canal.meu_emissor.take() {
                     s.no_ar.remove(&id);
                     s.pessoas.remove(&id);
                 }
-                if estava {
+                if fonte == Fonte::Tela {
+                    s.eu.vu = 0.0;
+                }
+                let alvo = AlvoTile::Propria(fonte);
+                if s.destaque == Some(alvo) {
+                    s.destaque = None;
+                }
+                if antes_no_ar && !s.eu.no_ar() {
                     s.ar_mudou = Some(agora);
+                }
+                let mut tarefas = Vec::new();
+                if let Some(wid) = s.janela_de(alvo) {
+                    s.soltas.remove(&wid);
+                    tarefas.push(window::close(wid));
+                }
+                if s.cheia == Some(alvo) {
+                    s.cheia = None;
+                    tarefas.push(window::set_mode(self.janela, window::Mode::Windowed));
+                }
+                if !tarefas.is_empty() {
+                    return Task::batch(tarefas);
                 }
             }
         }
@@ -797,49 +931,91 @@ impl App {
 
     fn na_sala(&mut self, m: Message) -> Task<Message> {
         let agora = self.agora;
+        let janela_principal = self.janela;
         let cfg_tx = &mut self.cfg.transmissao;
         let Tela::Sala(s) = &mut self.tela else {
             return Task::none();
         };
         let mut salvar = false;
         let tarefa = match m {
-            Message::Compartilhar(fonte) => {
-                let r = if fonte == Fonte::Camera {
-                    motor::RECURSOS.camera
+            Message::AlternarCompartilhar(fonte) => {
+                if s.eu.canal(fonte).ativo() {
+                    s.eu.canal_mut(fonte).estado = EstadoEu::Parando;
+                    s.motor.enviar(Comando::PararTransmissao(fonte));
+                    Task::none()
                 } else {
-                    motor::RECURSOS.transmitir
-                };
-                if let Err(e) = r {
-                    s.eu.erro = Some(e.into());
-                } else if s.eu.estado == EstadoEu::Fora && s.pode_transmitir() {
-                    s.eu.estado = EstadoEu::Abrindo("Abrindo…");
-                    s.eu.fonte = fonte;
-                    s.eu.erro = None;
-                    s.motor.enviar(Comando::Transmitir(PedidoTransmissao {
-                        fonte,
-                        conteudo: cfg_tx.conteudo,
-                        qualidade: cfg_tx.qualidade,
-                        programas: cfg_tx.programas.clone(),
-                        silenciado: cfg_tx.silenciado,
-                    }));
+                    self.iniciar_fonte(fonte)
+                }
+            }
+            Message::Compartilhar(fonte) => self.iniciar_fonte(fonte),
+            Message::PararCompartilhar(fonte) => {
+                if s.eu.canal(fonte).ativo() {
+                    s.eu.canal_mut(fonte).estado = EstadoEu::Parando;
+                    s.motor.enviar(Comando::PararTransmissao(fonte));
                 }
                 Task::none()
             }
-            Message::PararCompartilhar => {
-                if s.eu.no_ar() || matches!(s.eu.estado, EstadoEu::Abrindo(_)) {
-                    s.eu.estado = EstadoEu::Parando;
-                    s.motor.enviar(Comando::PararTransmissao);
+            Message::VerPropria(fonte, ver) => {
+                s.motor.mostrar_propria(fonte, ver);
+                if ver {
+                    s.ver_grafo = false;
+                } else {
+                    let alvo = AlvoTile::Propria(fonte);
+                    if s.destaque == Some(alvo) {
+                        s.destaque = None;
+                    }
+                    if let Some(wid) = s.janela_de(alvo) {
+                        s.soltas.remove(&wid);
+                        return window::close(wid);
+                    }
                 }
                 Task::none()
             }
-            Message::VerPropria(ver) => {
-                s.motor.mostrar_propria(ver);
-                Task::none()
+            Message::AlternarPropria(fonte) => {
+                let vendo = s.motor.vista_propria(fonte).is_some();
+                if vendo && s.ver_grafo {
+                    // Já está ligada, só estávamos olhando o grafo: volta para o vídeo
+                    s.ver_grafo = false;
+                    Task::none()
+                } else {
+                    s.motor.mostrar_propria(fonte, !vendo);
+                    if !vendo {
+                        s.ver_grafo = false;
+                        Task::none()
+                    } else {
+                        let alvo = AlvoTile::Propria(fonte);
+                        if s.destaque == Some(alvo) {
+                            s.destaque = None;
+                        }
+                        if let Some(wid) = s.janela_de(alvo) {
+                            s.soltas.remove(&wid);
+                            window::close(wid)
+                        } else {
+                            Task::none()
+                        }
+                    }
+                }
             }
             Message::Silenciar => {
                 cfg_tx.silenciado = !cfg_tx.silenciado;
                 s.motor.enviar(Comando::Silenciar(cfg_tx.silenciado));
                 salvar = true;
+                Task::none()
+            }
+            Message::AlternarAjustes => {
+                s.ajustes_abertos = !s.ajustes_abertos;
+                if s.ajustes_abertos && s.programas.is_none() {
+                    Task::perform(motor::listar_programas(), Message::Programas)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::AlternarVerGrafo => {
+                s.ver_grafo = !s.ver_grafo;
+                Task::none()
+            }
+            Message::AlternarTiraCameras => {
+                s.tira_cameras_aberta = !s.tira_cameras_aberta;
                 Task::none()
             }
             Message::AbrirProgramas => {
@@ -864,7 +1040,7 @@ impl App {
                     cfg_tx.programas.push(chave);
                 }
                 s.motor.enviar(Comando::Programas(cfg_tx.programas.clone()));
-                if !s.eu.no_ar() {
+                if !s.eu.tela.no_ar() {
                     s.eu.som = motor::descrever_som(&cfg_tx.programas);
                 }
                 salvar = true;
@@ -873,7 +1049,7 @@ impl App {
             Message::TodosProgramas => {
                 cfg_tx.programas.clear();
                 s.motor.enviar(Comando::Programas(Vec::new()));
-                if !s.eu.no_ar() {
+                if !s.eu.tela.no_ar() {
                     s.eu.som = motor::descrever_som(&cfg_tx.programas);
                 }
                 salvar = true;
@@ -896,21 +1072,17 @@ impl App {
                 salvar = true;
                 Task::none()
             }
-            Message::RecolherTela => {
-                s.recolhida_tela = !s.recolhida_tela;
-                Task::none()
-            }
-            Message::RecolherAoVivo => {
-                s.recolhida_ao_vivo = !s.recolhida_ao_vivo;
-                Task::none()
-            }
             Message::Assistir(emissor) => {
-                if Some(emissor) == s.eu.meu_emissor || !s.no_ar.contains_key(&emissor) {
+                if s.eu.eh_meu_emissor(emissor) || !s.no_ar.contains_key(&emissor) {
                     return Task::none();
                 }
+                let alvo = AlvoTile::Remoto(emissor);
+                if let Some(wid) = s.janela_de(alvo) {
+                    return window::gain_focus(wid);
+                }
+                s.ver_grafo = false;
                 if s.assistindo(emissor) {
-                    // já aberta: clicar de novo destaca
-                    s.destaque = Some(emissor);
+                    s.destaque = Some(alvo);
                 } else {
                     let painel = video::Painel::novo();
                     s.tiles.push(Tile {
@@ -932,33 +1104,114 @@ impl App {
                 Task::none()
             }
             Message::Fechar(emissor) => {
+                let alvo = AlvoTile::Remoto(emissor);
                 s.tiles.retain(|t| t.emissor != emissor);
                 s.motor.enviar(Comando::PararDeAssistir(emissor));
-                if s.destaque == Some(emissor) {
+                if s.destaque == Some(alvo) {
                     s.destaque = None;
                 }
-                if s.cheia == Some(emissor) {
-                    s.cheia = None;
-                    return self.modo_janela(window::Mode::Windowed);
+                let mut tarefas = Vec::new();
+                if let Some(wid) = s.janela_de(alvo) {
+                    s.soltas.remove(&wid);
+                    tarefas.push(window::close(wid));
                 }
-                Task::none()
+                if s.cheia == Some(alvo) {
+                    s.cheia = None;
+                    tarefas.push(window::set_mode(janela_principal, window::Mode::Windowed));
+                }
+                Task::batch(tarefas)
             }
-            Message::Destacar(emissor) => {
-                s.destaque = if s.destaque == Some(emissor) {
+            Message::Destacar(alvo) => {
+                s.destaque = if s.destaque == Some(alvo) {
                     None
                 } else {
-                    Some(emissor)
+                    Some(alvo)
                 };
                 Task::none()
             }
-            Message::TelaCheia(emissor) => {
-                let (modo, nova) = if s.cheia == Some(emissor) {
+            Message::TelaCheia(alvo) => {
+                let (modo, nova) = if s.cheia == Some(alvo) {
                     (window::Mode::Windowed, None)
                 } else {
-                    (window::Mode::Fullscreen, Some(emissor))
+                    (window::Mode::Fullscreen, Some(alvo))
                 };
                 s.cheia = nova;
-                return self.modo_janela(modo);
+                window::set_mode(janela_principal, modo)
+            }
+            Message::Soltar(alvo) => {
+                if let Some(wid) = s.janela_de(alvo) {
+                    return window::gain_focus(wid);
+                }
+                let eh_cam = match alvo {
+                    AlvoTile::Propria(Fonte::Camera) => true,
+                    AlvoTile::Propria(Fonte::Tela) => false,
+                    AlvoTile::Remoto(e) => s.eh_camera(e),
+                };
+                let size = if eh_cam {
+                    Size::new(480.0, 360.0)
+                } else {
+                    Size::new(960.0, 540.0)
+                };
+                let (wid, abrir) = window::open(window::Settings {
+                    size,
+                    min_size: Some(Size::new(300.0, 180.0)),
+                    icon: icone_da_janela(),
+                    #[cfg(target_os = "linux")]
+                    platform_specific: window::settings::PlatformSpecific {
+                        application_id: "bifrost".into(),
+                        ..Default::default()
+                    },
+                    exit_on_close_request: false,
+                    ..Default::default()
+                });
+                s.soltas.insert(
+                    wid,
+                    JanelaSolta {
+                        alvo,
+                        fixa: false,
+                        cheia: false,
+                    },
+                );
+                if s.destaque == Some(alvo) {
+                    s.destaque = None;
+                }
+                let mut tarefas = vec![abrir.map(Message::JanelaAberta)];
+                if s.cheia == Some(alvo) {
+                    s.cheia = None;
+                    tarefas.push(window::set_mode(janela_principal, window::Mode::Windowed));
+                }
+                Task::batch(tarefas)
+            }
+            Message::Acoplar(wid) => {
+                s.soltas.remove(&wid);
+                s.ver_grafo = false;
+                window::close(wid)
+            }
+            Message::FixarJanela(wid) => {
+                if let Some(j) = s.soltas.get_mut(&wid) {
+                    j.fixa = !j.fixa;
+                    let nivel = if j.fixa {
+                        window::Level::AlwaysOnTop
+                    } else {
+                        window::Level::Normal
+                    };
+                    window::set_level(wid, nivel)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::TelaCheiaJanela(wid) => {
+                if let Some(j) = s.soltas.get_mut(&wid) {
+                    j.cheia = !j.cheia;
+                    let modo = if j.cheia {
+                        window::Mode::Fullscreen
+                    } else {
+                        window::Mode::Windowed
+                    };
+                    window::set_mode(wid, modo)
+                } else {
+                    Task::none()
+                }
             }
             Message::Volume(emissor, v) => {
                 if let Some(t) = s.tiles.iter_mut().find(|t| t.emissor == emissor) {
@@ -1023,6 +1276,7 @@ impl App {
                 Task::none()
             }
             Message::SalvarNome => {
+                let mut fechar_soltas = Vec::new();
                 if let Some(n) = s.editando_nome.take() {
                     let n = n.trim().to_string();
                     if !n.is_empty() && n != s.destino.nome {
@@ -1030,11 +1284,23 @@ impl App {
                         s.motor.enviar(Comando::Renomear(n.clone()));
                         s.tiles.clear();
                         s.destaque = None;
+                        // Fecha janelas soltas remotas (serão desconectadas ao renomear)
+                        let remotas: Vec<window::Id> = s
+                            .soltas
+                            .iter()
+                            .filter_map(|(wid, j)| {
+                                matches!(j.alvo, AlvoTile::Remoto(_)).then_some(*wid)
+                            })
+                            .collect();
+                        for wid in remotas {
+                            s.soltas.remove(&wid);
+                            fechar_soltas.push(window::close(wid));
+                        }
                         self.cfg.nome = n;
                         salvar = true;
                     }
                 }
-                Task::none()
+                Task::batch(fechar_soltas)
             }
             _ => Task::none(),
         };
@@ -1044,8 +1310,39 @@ impl App {
         tarefa
     }
 
-    fn view(&self) -> Element<'_, Message> {
-        ui::view(self)
+    fn iniciar_fonte(&mut self, fonte: Fonte) -> Task<Message> {
+        let cfg_tx = &self.cfg.transmissao;
+        let Tela::Sala(s) = &mut self.tela else {
+            return Task::none();
+        };
+        let r = if fonte == Fonte::Camera {
+            motor::RECURSOS.camera
+        } else {
+            motor::RECURSOS.transmitir
+        };
+        if let Err(e) = r {
+            s.eu.canal_mut(fonte).erro = Some(e.into());
+            self.avisar(e);
+        } else if !s.pode_transmitir() {
+            self.avisar(
+                "Este convite só deixa assistir. Para transmitir, crie a sua sala ou peça um convite de emissor.",
+            );
+        } else if s.eu.canal(fonte).estado == EstadoEu::Fora {
+            s.eu.canal_mut(fonte).estado = EstadoEu::Abrindo("Abrindo…");
+            s.eu.canal_mut(fonte).erro = None;
+            s.motor.enviar(Comando::Transmitir(PedidoTransmissao {
+                fonte,
+                conteudo: cfg_tx.conteudo,
+                qualidade: cfg_tx.qualidade,
+                programas: cfg_tx.programas.clone(),
+                silenciado: cfg_tx.silenciado,
+            }));
+        }
+        Task::none()
+    }
+
+    fn view(&self, id: window::Id) -> Element<'_, Message> {
+        ui::view(self, id)
     }
 }
 

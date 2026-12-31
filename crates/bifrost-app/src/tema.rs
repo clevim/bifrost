@@ -5,7 +5,7 @@
 
 use iced::border::{self, Border};
 use iced::widget::{button, container, scrollable, slider, text_input};
-use iced::{color, Background, Color, Font, Shadow, Theme, Vector};
+use iced::{Background, Color, Font, Shadow, Theme, Vector, color};
 
 pub const CEU: Color = color!(0x121829);
 pub const CHAO: Color = color!(0x0d1220);
@@ -118,13 +118,6 @@ pub fn cabecalho(_: &Theme) -> container::Style {
     }
 }
 
-pub fn menu(_: &Theme) -> container::Style {
-    container::Style {
-        background: Some(CEU.into()),
-        ..Default::default()
-    }
-}
-
 pub fn palco(_: &Theme) -> container::Style {
     container::Style {
         background: Some(CHAO.into()),
@@ -191,16 +184,6 @@ pub fn selo(no_ar: bool) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
-/// Linha da lista de pessoas / transmissões.
-pub fn item(selecionado: bool, opacidade: f32) -> impl Fn(&Theme) -> container::Style {
-    move |_| container::Style {
-        background: selecionado.then(|| alfa(SELECIONADO, opacidade).into()),
-        text_color: Some(alfa(GEADA, opacidade)),
-        border: border::rounded(8.0),
-        ..Default::default()
-    }
-}
-
 /// Bolinha com a inicial da pessoa.
 pub fn bola(cor: Color) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
@@ -241,6 +224,65 @@ pub fn dica(_: &Theme) -> container::Style {
         text_color: Some(GEADA),
         border: border::rounded(6.0).color(LINHA).width(1.0),
         ..Default::default()
+    }
+}
+
+/// Barra flutuante (dock inferior e pílulas sobre o palco).
+pub fn barra_flutuante(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(alfa(CEU, 0.90).into()),
+        text_color: Some(GEADA),
+        border: border::rounded(999.0).color(LINHA).width(1.0),
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.42),
+            offset: Vector::new(0.0, 8.0),
+            blur_radius: 26.0,
+        },
+        ..Default::default()
+    }
+}
+
+/// Painel flutuante de ajustes (abre por cima do palco, sem sidebar fixa).
+pub fn painel_flutuante(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(alfa(CEU, 0.95).into()),
+        text_color: Some(GEADA),
+        border: border::rounded(14.0).color(LINHA).width(1.0),
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.55),
+            offset: Vector::new(-4.0, 12.0),
+            blur_radius: 40.0,
+        },
+        ..Default::default()
+    }
+}
+
+/// Pílula clicável (ao vivo, ações rápidas no dock/cabeçalho).
+pub fn pilula(ativo: bool, cor_ativo: Color) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let (fundo, borda, texto) = if ativo {
+            (
+                alfa(cor_ativo, if hover { 0.26 } else { 0.17 }),
+                alfa(cor_ativo, if hover { 0.85 } else { 0.55 }),
+                cor_ativo,
+            )
+        } else if hover {
+            (SUP2, BORDA_HOVER, GEADA)
+        } else {
+            (alfa(SUP, 0.9), LINHA, GEADA)
+        };
+        button::Style {
+            background: Some(fundo.into()),
+            text_color: if status == button::Status::Disabled {
+                alfa(APAGADO, 0.55)
+            } else {
+                texto
+            },
+            border: border::rounded(999.0).color(borda).width(1.0),
+            shadow: Shadow::default(),
+            snap: true,
+        }
     }
 }
 

@@ -21,7 +21,7 @@ const PRAZO_ENTRAR: Duration = Duration::from_secs(10);
 const MAX_MENSAGEM: usize = 64 * 1024;
 
 /// Dados para entrar numa sala.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Entrada {
     pub sala: String,
     pub convite: String,
@@ -30,6 +30,8 @@ pub struct Entrada {
     pub upload_kbps: Option<u32>,
     /// Espectador: aceita repassar para outros.
     pub ajuda_transmitir: bool,
+    /// Emissor: esta transmissão é uma câmera (`false` = tela).
+    pub camera: bool,
 }
 
 impl std::fmt::Debug for Entrada {
@@ -118,6 +120,7 @@ impl ClienteSinal {
             upload_kbps: e.upload_kbps,
             ajuda_transmitir: e.ajuda_transmitir,
             nativo: true,
+            camera: e.camera,
         })
         .await?;
         let r = tokio::time::timeout(PRAZO_ENTRAR, self.receber())

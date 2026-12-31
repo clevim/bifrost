@@ -80,6 +80,18 @@ impl Codificador {
         self != Codificador::X264
     }
 
+    /// A conversão deste codificador aceita `memory:DMABuf` direto da fonte?
+    /// Só `vapostproc` e `vaapipostproc` importam DMA-BUF; nos outros (`videoconvert`),
+    /// pedir `video/x-raw` em memória comum evita falhas de negociação no PipeWire.
+    pub fn aceita_dmabuf(self) -> bool {
+        let existe = |f: &str| gst::ElementFactory::find(f).is_some();
+        match self {
+            Codificador::VaH264 | Codificador::VaH264Lp => existe("vapostproc"),
+            Codificador::VaapiH264 => existe("vaapipostproc"),
+            _ => false,
+        }
+    }
+
     /// Elementos entre a fonte de vídeo crua e o codificador (conversão de cor/memória).
     ///
     /// Nos VA a conversão é na GPU (`vapostproc`/`vaapipostproc`), que aceita DMA-BUF:
@@ -90,11 +102,12 @@ impl Codificador {
         let existe = |f: &str| gst::ElementFactory::find(f).is_some();
         match self {
             Codificador::VaH264 | Codificador::VaH264Lp if existe("vapostproc") => {
-                "vapostproc ! video/x-raw(memory:VAMemory),format=NV12".into()
+                "vapostproc ! video/x-raw(memory:VAMemory),format=NV12,pixel-aspect-ratio=1/1"
+                    .into()
             }
             Codificador::VaapiH264 if existe("vaapipostproc") => "vaapipostproc".into(),
-            Codificador::X264 => "videoconvert ! video/x-raw,format=I420".into(),
-            _ => "videoconvert ! video/x-raw,format=NV12".into(),
+            Codificador::X264 => "videoconvert ! video/x-raw,format=I420,pixel-aspect-ratio=1/1".into(),
+            _ => "videoconvert ! video/x-raw,format=NV12,pixel-aspect-ratio=1/1".into(),
         }
     }
 
@@ -110,7 +123,7 @@ impl Codificador {
                 ("key-int-max", vec![g]),
                 ("b-frames", v(&["0"])),
                 ("ref-frames", v(&["1"])),
-                ("target-usage", v(&["6"])),
+                ("target-usage", v(&["4", "6"])),
             ],
             Codificador::VaapiH264 => vec![
                 ("rate-control", v(&["cbr"])),
@@ -120,9 +133,15 @@ impl Codificador {
                 ("tune", v(&["low-power", "none"])),
             ],
             Codificador::NvCudaH264 | Codificador::NvH264 | Codificador::NvAutoGpuH264 => vec![
-                ("preset", v(&["p1", "low-latency-hp", "low-latency"])),
-                ("tune", v(&["ultra-low-latency", "low-latency"])),
+                // p4 (medium) + low-latency + two-pass-quarter + spatial-aq entregam texto
+                // e cenas escuras muito mais nítidos sem adicionar latência de quadro.
+                ("preset", v(&["p4", "p3", "low-latency-hq", "low-latency"])),
+                ("tune", v(&["low-latency", "ultra-low-latency"])),
                 ("rc-mode", v(&["cbr", "cbr-ld-hq"])),
+                ("multi-pass", v(&["two-pass-quarter", "default"])),
+                ("spatial-aq", v(&["true"])),
+                ("aq-strength", v(&["8"])),
+                ("repeat-sequence-header", v(&["true"])),
                 ("bitrate", vec![k]),
                 ("gop-size", vec![g]),
                 ("bframes", v(&["0"])),
@@ -135,17 +154,17 @@ impl Codificador {
                 ("gop-size", vec![g]),
                 ("b-frames", v(&["0"])),
                 ("low-latency", v(&["true"])),
-                ("target-usage", v(&["7"])),
+                ("target-usage", v(&["4", "7"])),
             ],
             Codificador::X264 => vec![
                 ("tune", v(&["zerolatency"])),
-                ("speed-preset", v(&["superfast"])),
+                ("speed-preset", v(&["veryfast", "superfast"])),
                 ("pass", v(&["cbr"])),
                 ("bitrate", vec![k]),
                 ("key-int-max", vec![g]),
                 ("bframes", v(&["0"])),
                 // Buffer do VBV curto (ms): taxa mais constante, menos picos na rede.
-                ("vbv-buf-capacity", v(&["300"])),
+                ("vbv-buf-capacity", v(&["500"])),
             ],
         }
     }

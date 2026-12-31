@@ -86,6 +86,7 @@ async fn transmitir(
                 nome: nome.into(),
                 upload_kbps: Some(20_000),
                 ajuda_transmitir: false,
+                camera: false,
             },
             reconectar: false,
             usar_stun_do_servidor: true,
@@ -217,6 +218,7 @@ async fn espectador_nativo_assiste_duas_transmissoes() {
                 nome: "espectador nativo".into(),
                 upload_kbps: None,
                 ajuda_transmitir: false,
+                camera: false,
             },
             reconectar: false,
         },
@@ -235,7 +237,7 @@ async fn espectador_nativo_assiste_duas_transmissoes() {
             .unwrap()
         {
             EventoEspectador::NaSala { .. } => na_sala = true,
-            EventoEspectador::TransmissaoNoAr { emissor, nome } => {
+            EventoEspectador::TransmissaoNoAr { emissor, nome, .. } => {
                 no_ar.insert(emissor, nome);
             }
             EventoEspectador::Recusado { motivo } => panic!("espectador recusado: {motivo}"),

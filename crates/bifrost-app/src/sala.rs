@@ -1,8 +1,10 @@
 //! Estado da sala (o que a interface sabe dela) e as regras de quem é quem.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
+
+use iced::window;
 
 use crate::motor::{Destino, Fonte, Medidas, Motor, Papel, PeerId, ProgramaSom};
 use crate::video::Painel;
@@ -27,6 +29,7 @@ pub struct Transmissao {
     pub nome: String,
     pub desde: Instant,
     pub altura: Option<u32>,
+    pub camera: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -54,6 +57,23 @@ pub struct Tile {
     pub com_som: bool,
 }
 
+/// Qualquer tile exibível (remoto ou sua própria prévia), para destacar ou soltar em janela.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AlvoTile {
+    Remoto(PeerId),
+    Propria(Fonte),
+}
+
+/// Uma janela destacada (pop-out) de uma live ou câmera.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JanelaSolta {
+    pub alvo: AlvoTile,
+    /// Sempre no topo (PiP).
+    pub fixa: bool,
+    /// Em tela cheia nessa janela.
+    pub cheia: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum EstadoEu {
     Fora,
@@ -63,21 +83,75 @@ pub enum EstadoEu {
     Parando,
 }
 
+/// Estado de um canal seu (tela ou câmera): ambos podem rodar ao mesmo tempo.
+#[derive(Debug)]
+pub struct CanalEu {
+    pub estado: EstadoEu,
+    pub medidas: Medidas,
+    pub erro: Option<String>,
+    pub meu_emissor: Option<PeerId>,
+    pub desde: Option<Instant>,
+}
+
+impl Default for CanalEu {
+    fn default() -> Self {
+        Self {
+            estado: EstadoEu::Fora,
+            medidas: Medidas::default(),
+            erro: None,
+            meu_emissor: None,
+            desde: None,
+        }
+    }
+}
+
+impl CanalEu {
+    pub fn no_ar(&self) -> bool {
+        matches!(self.estado, EstadoEu::NoAr | EstadoEu::Parando)
+    }
+
+    pub fn ativo(&self) -> bool {
+        !matches!(self.estado, EstadoEu::Fora)
+    }
+}
+
 #[derive(Debug)]
 pub struct Eu {
-    pub estado: EstadoEu,
-    pub fonte: Fonte,
-    pub medidas: Medidas,
+    pub tela: CanalEu,
+    pub camera: CanalEu,
     /// Nível do som suavizado (sobe na hora, desce devagar).
     pub vu: f32,
     pub som: String,
-    pub erro: Option<String>,
-    pub meu_emissor: Option<PeerId>,
 }
 
 impl Eu {
+    pub fn canal(&self, fonte: Fonte) -> &CanalEu {
+        match fonte {
+            Fonte::Tela => &self.tela,
+            Fonte::Camera => &self.camera,
+        }
+    }
+
+    pub fn canal_mut(&mut self, fonte: Fonte) -> &mut CanalEu {
+        match fonte {
+            Fonte::Tela => &mut self.tela,
+            Fonte::Camera => &mut self.camera,
+        }
+    }
+
+    /// Pelo menos um canal (tela ou câmera) está no ar?
     pub fn no_ar(&self) -> bool {
-        matches!(self.estado, EstadoEu::NoAr | EstadoEu::Parando)
+        self.tela.no_ar() || self.camera.no_ar()
+    }
+
+    /// Este PeerId é uma das suas conexões de emissor (tela ou câmera)?
+    pub fn eh_meu_emissor(&self, id: PeerId) -> bool {
+        self.tela.meu_emissor == Some(id) || self.camera.meu_emissor == Some(id)
+    }
+
+    /// Último erro (se houver) de tela ou câmera.
+    pub fn ultimo_erro(&self) -> Option<&str> {
+        self.tela.erro.as_deref().or(self.camera.erro.as_deref())
     }
 }
 
@@ -91,17 +165,22 @@ pub struct Sala {
     pub pessoas: BTreeMap<PeerId, Pessoa>,
     pub no_ar: BTreeMap<PeerId, Transmissao>,
     pub tiles: Vec<Tile>,
-    pub destaque: Option<PeerId>,
-    pub cheia: Option<PeerId>,
+    pub destaque: Option<AlvoTile>,
+    pub cheia: Option<AlvoTile>,
+    /// Janelas soltas (detach) indexadas pelo `window::Id`.
+    pub soltas: HashMap<window::Id, JanelaSolta>,
     pub eu: Eu,
     /// Quando o "no ar" mudou (faixa, varredura, íris da logo).
     pub ar_mudou: Option<Instant>,
     pub programas: Option<Result<Vec<ProgramaSom>, String>>,
     pub programas_abertos: bool,
     pub qualidades_abertas: bool,
-    /// "Sua tela" e "Ao vivo" recolhem pelo título; "Na sala" não.
-    pub recolhida_tela: bool,
-    pub recolhida_ao_vivo: bool,
+    /// Painel flutuante de ajustes (som, qualidade, nome, trocar sala).
+    pub ajustes_abertos: bool,
+    /// Força mostrar o grafo interativo no palco mesmo com tiles abertos.
+    pub ver_grafo: bool,
+    /// Tira lateral/inferior de câmeras quando há telas abertas.
+    pub tira_cameras_aberta: bool,
     pub editando_nome: Option<String>,
     pub link_copiado: Option<Instant>,
     pub mensagem: (String, Instant),
@@ -125,21 +204,20 @@ impl Sala {
             tiles: Vec::new(),
             destaque: None,
             cheia: None,
+            soltas: HashMap::new(),
             eu: Eu {
-                estado: EstadoEu::Fora,
-                fonte: Fonte::Tela,
-                medidas: Medidas::default(),
+                tela: CanalEu::default(),
+                camera: CanalEu::default(),
                 vu: 0.0,
                 som: String::new(),
-                erro: None,
-                meu_emissor: None,
             },
             ar_mudou: None,
             programas: None,
             programas_abertos: false,
             qualidades_abertas: false,
-            recolhida_tela: false,
-            recolhida_ao_vivo: false,
+            ajustes_abertos: false,
+            ver_grafo: false,
+            tira_cameras_aberta: true,
             editando_nome: None,
             link_copiado: None,
             mensagem: (String::new(), agora),
@@ -150,20 +228,52 @@ impl Sala {
         self.destino.convite_emissor.is_some()
     }
 
-    /// As transmissões dos outros (a sua não entra em "Ao vivo").
+    /// As transmissões dos outros (as suas não entram em "Ao vivo").
     pub fn outras(&self) -> impl Iterator<Item = (&PeerId, &Transmissao)> {
-        let meu = self.eu.meu_emissor;
-        self.no_ar.iter().filter(move |(k, _)| Some(**k) != meu)
+        self.no_ar
+            .iter()
+            .filter(move |(k, _)| !self.eu.eh_meu_emissor(**k))
     }
 
     pub fn assistindo(&self, emissor: PeerId) -> bool {
         self.tiles.iter().any(|t| t.emissor == emissor)
     }
 
+    /// Este tile está aberto numa janela destacada (pop-out)?
+    pub fn esta_solto(&self, alvo: AlvoTile) -> bool {
+        self.soltas.values().any(|j| j.alvo == alvo)
+    }
+
+    /// `window::Id` da janela destacada de `alvo`, se existir.
+    pub fn janela_de(&self, alvo: AlvoTile) -> Option<window::Id> {
+        self.soltas
+            .iter()
+            .find_map(|(id, j)| (j.alvo == alvo).then_some(*id))
+    }
+
+    /// Esta transmissão remota é câmera? (usa o campo do servidor, com reserva pela
+    /// proporção quando um servidor antigo não envia o campo).
+    pub fn eh_camera(&self, emissor: PeerId) -> bool {
+        self.no_ar.get(&emissor).is_some_and(|t| t.camera)
+    }
+
+    /// Há algum tile visível dentro da janela principal (não destacado)?
+    pub fn tem_tiles_no_palco(&self) -> bool {
+        let remoto = self
+            .tiles
+            .iter()
+            .any(|t| !self.esta_solto(AlvoTile::Remoto(t.emissor)));
+        let propria_tela = self.motor.vista_propria(Fonte::Tela).is_some()
+            && !self.esta_solto(AlvoTile::Propria(Fonte::Tela));
+        let propria_cam = self.motor.vista_propria(Fonte::Camera).is_some()
+            && !self.esta_solto(AlvoTile::Propria(Fonte::Camera));
+        remoto || propria_tela || propria_cam
+    }
+
     /// De quem é cada transmissão: a pessoa (conexão de espectador) com o mesmo nome do
     /// emissor; a sua é sempre sua; sem par, o emissor é uma pessoa sozinho.
     pub fn dono(&self, emissor: PeerId) -> PeerId {
-        if Some(emissor) == self.eu.meu_emissor {
+        if self.eu.eh_meu_emissor(emissor) {
             if let Some(v) = self.voce {
                 return v;
             }
@@ -175,7 +285,7 @@ impl Sala {
             .or_else(|| self.pessoas.get(&emissor).map(|p| p.nome.as_str()));
         if let Some(nome) = nome {
             if let Some((id, _)) = self.pessoas.iter().find(|(id, p)| {
-                p.papel == Papel::Espectador && p.nome == nome && Some(**id) != self.eu.meu_emissor
+                p.papel == Papel::Espectador && p.nome == nome && !self.eu.eh_meu_emissor(**id)
             }) {
                 return *id;
             }
@@ -189,7 +299,7 @@ impl Sala {
             .pessoas
             .iter()
             .filter(|(id, p)| p.papel == Papel::Espectador || self.dono(**id) == **id)
-            .filter(|(id, _)| Some(**id) != self.eu.meu_emissor)
+            .filter(|(id, _)| !self.eu.eh_meu_emissor(**id))
             .map(|(id, p)| (*id, p))
             .collect();
         v.sort_by_key(|(id, _)| (Some(*id) != self.voce, *id));
@@ -206,9 +316,15 @@ impl Sala {
     }
 }
 
-/// Grade que cabe sem rolar: o número de colunas que deixa os tiles 16:9 maiores.
-pub fn grade(n: usize, largura: f32, altura: f32, espaco: f32) -> (usize, f32, f32) {
-    if n == 0 {
+/// Grade que cabe sem rolar: o número de colunas que deixa os tiles com `proporcao` maiores.
+pub fn grade_proporcao(
+    n: usize,
+    largura: f32,
+    altura: f32,
+    espaco: f32,
+    proporcao: f32,
+) -> (usize, f32, f32) {
+    if n == 0 || largura <= 0.0 || altura <= 0.0 {
         return (1, 0.0, 0.0);
     }
     let mut melhor = (1, 0.0f32, 0.0f32);
@@ -216,16 +332,24 @@ pub fn grade(n: usize, largura: f32, altura: f32, espaco: f32) -> (usize, f32, f
         let linhas = n.div_ceil(colunas);
         let w = (largura - espaco * (colunas as f32 - 1.0)) / colunas as f32;
         let h = (altura - espaco * (linhas as f32 - 1.0)) / linhas as f32;
-        let (tw, th) = if w / h > 16.0 / 9.0 {
-            (h * 16.0 / 9.0, h)
+        if w <= 0.0 || h <= 0.0 {
+            continue;
+        }
+        let (tw, th) = if w / h > proporcao {
+            (h * proporcao, h)
         } else {
-            (w, w * 9.0 / 16.0)
+            (w, w / proporcao)
         };
         if tw * th > melhor.1 * melhor.2 {
             melhor = (colunas, tw.max(0.0), th.max(0.0));
         }
     }
     melhor
+}
+
+/// Grade 16:9 que cabe sem rolar (para transmissões de tela).
+pub fn grade(n: usize, largura: f32, altura: f32, espaco: f32) -> (usize, f32, f32) {
+    grade_proporcao(n, largura, altura, espaco, 16.0 / 9.0)
 }
 
 #[cfg(test)]

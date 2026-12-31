@@ -60,6 +60,7 @@ struct Membro {
     upload_kbps: Option<u32>,
     ajuda_transmitir: bool,
     nativo: bool,
+    camera: bool,
 }
 
 impl Membro {
@@ -267,6 +268,7 @@ struct PedidoEntrada {
     upload_kbps: Option<u32>,
     ajuda_transmitir: bool,
     nativo: bool,
+    camera: bool,
 }
 
 /// Estado do servidor de sinalização.
@@ -541,6 +543,7 @@ impl Estado {
             upload_kbps: p.upload_kbps,
             ajuda_transmitir: p.ajuda_transmitir,
             nativo: p.nativo,
+            camera: p.camera,
         };
 
         // Para quem entrou: boas-vindas, quem já está e o que está no ar.
@@ -566,6 +569,7 @@ impl Estado {
                 m.enviar(DoServidor::NoAr {
                     emissor: id,
                     nome: nome.clone(),
+                    camera: p.camera,
                 });
             }
         }
@@ -573,6 +577,7 @@ impl Estado {
             membro.enviar(DoServidor::NoAr {
                 emissor: *e,
                 nome: s.membros[e].nome.clone(),
+                camera: s.membros[e].camera,
             });
         }
         if let Some(pl) = plano {
@@ -1016,6 +1021,7 @@ impl Sessao {
                     upload_kbps,
                     ajuda_transmitir,
                     nativo,
+                    camera,
                 } => {
                     let p = PedidoEntrada {
                         sala: sala.clone(),
@@ -1025,6 +1031,7 @@ impl Sessao {
                         upload_kbps,
                         ajuda_transmitir,
                         nativo,
+                        camera,
                     };
                     match self.estado.entrar(
                         p,

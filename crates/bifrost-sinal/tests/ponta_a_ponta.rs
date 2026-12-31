@@ -167,6 +167,7 @@ async fn emissor_servidor_espectador() {
                 nome: "emissor de teste".into(),
                 upload_kbps: Some(20_000),
                 ajuda_transmitir: false,
+                camera: false,
             },
             reconectar: true,
             usar_stun_do_servidor: true,
@@ -199,6 +200,7 @@ async fn emissor_servidor_espectador() {
                 nome: "espectador".into(),
                 upload_kbps: None,
                 ajuda_transmitir: false,
+                camera: false,
             },
         )
         .await

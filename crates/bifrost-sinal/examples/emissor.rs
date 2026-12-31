@@ -120,6 +120,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 nome,
                 upload_kbps: None,
                 ajuda_transmitir: false,
+                camera: false,
             },
             reconectar: true,
             usar_stun_do_servidor: true,

@@ -171,6 +171,7 @@ pub fn entrar_msg(sala: &str, convite: &str, papel: Papel, nome: &str) -> DoClie
         upload_kbps: Some(20_000),
         ajuda_transmitir: true,
         nativo: true,
+        camera: false,
     }
 }
 

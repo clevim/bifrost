@@ -57,6 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     nome,
                     upload_kbps: None,
                     ajuda_transmitir: false,
+                    camera: false,
                 },
                 reconectar: true,
             },
@@ -79,7 +80,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             tokio::select! {
                 e = eventos.recv_async() => match e {
                     Ok(EventoEspectador::Encerrado) | Err(_) => break,
-                    Ok(EventoEspectador::TransmissaoNoAr { emissor, nome }) => {
+                    Ok(EventoEspectador::TransmissaoNoAr { emissor, nome, .. }) => {
                         println!("no ar: {emissor} ({nome})");
                         let t0 = std::time::Instant::now();
                         match esp.assistir(emissor) {

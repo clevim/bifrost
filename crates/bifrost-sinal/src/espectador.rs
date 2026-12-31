@@ -88,6 +88,7 @@ pub enum EventoEspectador {
     TransmissaoNoAr {
         emissor: PeerId,
         nome: String,
+        camera: bool,
     },
     /// A transmissão saiu do ar.
     TransmissaoFora {
@@ -442,7 +443,11 @@ async fn sessao(
                         avisar(tx, EventoEspectador::Entrou { quem, nome, papel });
                     }
                     DoServidor::Saiu { quem } => avisar(tx, EventoEspectador::Saiu { quem }),
-                    DoServidor::NoAr { emissor, nome } => {
+                    DoServidor::NoAr {
+                        emissor,
+                        nome,
+                        camera,
+                    } => {
                         a_confirmar.remove(&emissor);
                         let novo = visto
                             .lock()
@@ -451,7 +456,14 @@ async fn sessao(
                             .insert(emissor, nome.clone())
                             .is_none();
                         if novo {
-                            avisar(tx, EventoEspectador::TransmissaoNoAr { emissor, nome });
+                            avisar(
+                                tx,
+                                EventoEspectador::TransmissaoNoAr {
+                                    emissor,
+                                    nome,
+                                    camera,
+                                },
+                            );
                         }
                         if let Some(a) = abertas.get_mut(&emissor) {
                             if a.alvo.is_none() {
