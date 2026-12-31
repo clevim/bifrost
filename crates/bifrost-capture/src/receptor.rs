@@ -181,9 +181,12 @@ fn pods_buffers(dmabuf: bool) -> Result<Vec<Vec<u8>>, Erro> {
                 spa::sys::SPA_PARAM_BUFFERS_buffers,
                 Value::Choice(ChoiceValue::Int(Choice(
                     ChoiceFlags::empty(),
+                    // Mínimo 1, como o `pipewiresrc` desde a 1.4.4: o KWin 6 oferece de 2 a
+                    // 4 e o PipeWire ≥ 1.5.81 recusa interseção vazia ("error alloc
+                    // buffers: Invalid argument"). O padrão 8 cai para o do produtor.
                     ChoiceEnum::Range {
                         default: 8,
-                        min: 2,
+                        min: 1,
                         max: 16,
                     },
                 ))),

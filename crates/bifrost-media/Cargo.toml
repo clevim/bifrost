@@ -21,3 +21,8 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [dev-dependencies]
 env_logger = "0.11"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# tests/tela_pipewire.rs: PR_SET_PDEATHSIG nos processos de teste (daemon e produtor
+# não sobram nem quando o teste aborta).
+libc = "0.2"

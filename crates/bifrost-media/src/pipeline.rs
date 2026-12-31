@@ -332,7 +332,7 @@ pub struct Pipeline {
     pub estatisticas: Arc<Estatisticas>,
     parar: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
-    erro: Arc<Mutex<Option<String>>>,
+    erro: Arc<Mutex<Option<ErroPipeline>>>,
     #[cfg(unix)]
     _fd: Option<OwnedFd>,
 }
@@ -461,6 +461,15 @@ impl Pipeline {
             .downcast::<gst::Pipeline>()
             .map_err(|_| Erro::Gst("a descrição não virou Pipeline".into()))?;
         pipeline.use_clock(Some(&gst::SystemClock::obtain()));
+        // Daqui em diante qualquer `?` solta a `Montagem`, que leva a pipeline para NULL e
+        // espera as threads antes de soltar os elementos (sem isso o GStreamer reclama
+        // "Trying to dispose element ..., but it is in READY instead of the NULL state").
+        let mut montagem = Montagem {
+            pipeline: pipeline.clone(),
+            parar: Arc::new(AtomicBool::new(false)),
+            threads: Vec::new(),
+            pronta: false,
+        };
 
         let estat = Arc::new(Estatisticas::default());
         let (tx, rx) = flume::bounded::<QuadroCodificado>(1024);
@@ -479,22 +488,7 @@ impl Pipeline {
                 let src = pipeline
                     .by_name("fonte_video")
                     .ok_or_else(|| Erro::Gst("sem pipewiresrc".into()))?;
-                if !definir(&src, "fd", &fd.as_raw_fd().to_string()) {
-                    return Err(Erro::Gst("pipewiresrc não aceitou o fd do portal".into()));
-                }
-                // `path` (id do nó) é o que funciona com o remote do portal.
-                if !definir(&src, "path", &no.to_string()) {
-                    definir(&src, "target-object", &no.to_string());
-                }
-                definir(&src, "always-copy", "false");
-                // No PipeWire 1.0 (Ubuntu 24.04 / AppImage) `min-buffers` começa em 8, mas
-                // o KWin 6 (Plasma 6) oferece no máximo 4 buffers (`[2, 4]`), e o PipeWire
-                // recusa a alocação com EINVAL ("error alloc buffers: Argumento inválido").
-                // Pedir `min-buffers=1` (o novo padrão do PipeWire >= 1.2) faz a interseção
-                // funcionar em qualquer compositor.
-                definir(&src, "min-buffers", "1");
-                // Reenvia o último quadro se o compositor ficar quieto (o "nada mudou").
-                definir(&src, "keepalive-time", &cfg.manter_vivo.to_string());
+                configurar_pipewiresrc(&src, fd.as_raw_fd(), no, cfg.manter_vivo)?;
                 fd_guardado = Some(fd);
             }
 
@@ -570,8 +564,7 @@ impl Pipeline {
             }
         }
 
-        let parar = Arc::new(AtomicBool::new(false));
-        let mut threads = Vec::new();
+        let parar = montagem.parar.clone();
         for (nome, tipo, fonte) in [
             ("audio", TipoMidia::Audio, cfg.audio),
             ("mic", TipoMidia::Microfone, cfg.microfone),
@@ -594,7 +587,7 @@ impl Pipeline {
                 definir(&src, "leaky-type", "downstream");
                 let p = pipeline.clone();
                 let parar_c = parar.clone();
-                threads.push(
+                montagem.threads.push(
                     std::thread::Builder::new()
                         .name(format!("bifrost-appsrc-{nome}"))
                         .spawn(move || alimentar_audio(&p, &src, &blocos, &parar_c))?,
@@ -607,7 +600,7 @@ impl Pipeline {
         {
             let parar_c = parar.clone();
             let erro_c = erro.clone();
-            threads.push(
+            montagem.threads.push(
                 std::thread::Builder::new()
                     .name("bifrost-gst-bus".into())
                     .spawn(move || {
@@ -624,16 +617,22 @@ impl Pipeline {
                             };
                             match msg.view() {
                                 gst::MessageView::Error(e) => {
-                                    let texto = format!(
-                                        "{}: {} ({:?})",
+                                    log::error!(
+                                        "pipeline: {}: {} ({:?})",
                                         msg.src()
                                             .map(|s| s.path_string().to_string())
                                             .unwrap_or_default(),
                                         e.error(),
                                         e.debug()
                                     );
-                                    log::error!("pipeline: {texto}");
-                                    *erro_c.lock().unwrap_or_else(|e| e.into_inner()) = Some(texto);
+                                    // Fica o primeiro: os seguintes costumam ser consequência
+                                    // dele (o "Internal data stream error ... not-negotiated"
+                                    // do basesrc vem depois do erro real da fonte).
+                                    let mut guardado =
+                                        erro_c.lock().unwrap_or_else(|e| e.into_inner());
+                                    if guardado.is_none() {
+                                        *guardado = Some(explicar_erro(msg.src(), &e.error()));
+                                    }
                                 }
                                 gst::MessageView::Warning(w) => {
                                     log::warn!("pipeline: {}", w.error())
@@ -647,21 +646,26 @@ impl Pipeline {
         }
 
         if let Err(e) = pipeline.set_state(gst::State::Playing) {
-            // Sem levar para NULL antes de soltar a pipeline, o GStreamer despeja
-            // GStreamer-CRITICAL para cada elemento preso em READY e vaza as threads.
-            parar.store(true, Ordering::Relaxed);
-            let _ = pipeline.set_state(gst::State::Null);
-            for t in threads {
-                let _ = t.join();
-            }
-            let detalhe = erro
-                .lock()
-                .ok()
-                .and_then(|g| g.clone())
-                .map(|m| format!(" ({m})"))
-                .unwrap_or_default();
-            return Err(Erro::Gst(format!("não foi para PLAYING: {e}{detalhe}")));
+            // O porquê vem pelo bus (a thread acima guarda); espera um pouco por ele, que
+            // "Element failed to change its state" sozinho não diz nada à pessoa.
+            let fim = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            let motivo = loop {
+                let m = erro.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if m.is_some() || std::time::Instant::now() >= fim {
+                    break m;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+            return Err(match motivo {
+                Some(ErroPipeline {
+                    texto,
+                    captura: true,
+                }) => Erro::Captura(texto),
+                Some(ErroPipeline { texto, .. }) => Erro::Gst(texto),
+                None => Erro::Gst(format!("não foi para PLAYING: {e}")),
+            });
         }
+        let threads = montagem.pronta();
 
         let interno = Arc::new(Interno {
             pipeline,
@@ -693,8 +697,14 @@ impl Pipeline {
     }
 
     /// Último erro da pipeline, se houve.
+    ///
+    /// O texto já vem explicado para a pessoa (de onde veio e o que o GStreamer disse);
+    /// o detalhe técnico completo vai para o log.
     pub fn erro(&self) -> Option<String> {
-        self.erro.lock().ok().and_then(|e| e.clone())
+        self.erro
+            .lock()
+            .ok()
+            .and_then(|e| e.as_ref().map(|e| e.texto.clone()))
     }
 
     pub fn pedir_quadro_chave(&self) {
@@ -716,10 +726,109 @@ impl Drop for Pipeline {
     }
 }
 
+/// Uma pipeline que ainda está subindo. Se a montagem falhar no meio (`?`), o `Drop`
+/// leva a pipeline para NULL e espera as threads; só depois os elementos são soltos.
+struct Montagem {
+    pipeline: gst::Pipeline,
+    parar: Arc<AtomicBool>,
+    threads: Vec<JoinHandle<()>>,
+    pronta: bool,
+}
+
+impl Montagem {
+    /// A pipeline subiu: as threads passam para o [`Pipeline`].
+    fn pronta(&mut self) -> Vec<JoinHandle<()>> {
+        self.pronta = true;
+        std::mem::take(&mut self.threads)
+    }
+}
+
+impl Drop for Montagem {
+    fn drop(&mut self) {
+        if self.pronta {
+            return;
+        }
+        self.parar.store(true, Ordering::Relaxed);
+        let _ = self.pipeline.set_state(gst::State::Null);
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Erro da pipeline já explicado.
+#[derive(Debug, Clone)]
+struct ErroPipeline {
+    texto: String,
+    /// Veio de uma fonte (tela, câmera, som), não do codificador.
+    captura: bool,
+}
+
+/// Explica o erro pelo elemento que o mandou (os nomes da descrição da pipeline).
+fn explicar_erro(origem: Option<&gst::Object>, erro: &gst::glib::Error) -> ErroPipeline {
+    let nome = origem.map(|o| o.name().to_string()).unwrap_or_default();
+    let fabrica = origem
+        .and_then(|o| o.downcast_ref::<gst::Element>())
+        .and_then(|e| e.factory())
+        .map(|f| f.name().to_string())
+        .unwrap_or_default();
+    let msg = erro.message();
+    let texto = match (nome.as_str(), fabrica.as_str()) {
+        ("fonte_video", "pipewiresrc") if msg.contains("alloc buffers") => format!(
+            "A captura de vídeo não abriu: o PipeWire não conseguiu combinar os buffers \
+             com quem manda a imagem (o compositor ou a câmera). Detalhe: {msg}"
+        ),
+        ("fonte_video", "pipewiresrc") => format!("A captura de vídeo (PipeWire) falhou: {msg}"),
+        ("fonte_video", "v4l2src") => format!("A câmera não abriu: {msg}"),
+        ("fonte_video", _) => format!("A fonte de vídeo falhou: {msg}"),
+        ("fonte_audio", _) => format!("A captura do som falhou: {msg}"),
+        ("fonte_mic", _) => format!("A captura do microfone falhou: {msg}"),
+        ("codificador", f) => format!("O codificador {f} falhou: {msg}"),
+        ("", _) => msg.to_string(),
+        (n, _) => format!("A pipeline falhou em {n}: {msg}"),
+    };
+    ErroPipeline {
+        texto,
+        captura: nome.starts_with("fonte_"),
+    }
+}
+
+/// Liga o `pipewiresrc` ao remote do portal (fd + id do nó).
+///
+/// `min-buffers=1`: o `pipewiresrc` até a versão 1.4.3 pede `buffers` entre 8 e
+/// INT32_MAX (`DEFAULT_MIN_BUFFERS 8`); é o do Ubuntu 24.04 (1.0.5) que vai na AppImage.
+/// O KWin 6 oferece entre 2 e 4 (`screencaststream.cpp`, `newStreamParams`) e a
+/// câmera do libcamera, 4. Até o PipeWire 1.4 o servidor aceitava a interseção vazia
+/// ([8, 4]); desde o 1.5.81/1.6.0 (commit fff8f63c0, "spa: reject impossible ranges
+/// after filtering") ela dá `-EINVAL` e o link morre com "error alloc buffers: Invalid
+/// argument". Com 1 o intervalo é [1, ∞): cabe em qualquer produtor. É o mesmo valor
+/// que o `pipewiresrc` voltou a usar por padrão na 1.4.4 (commit eda42ef2f).
+#[cfg(unix)]
+fn configurar_pipewiresrc(
+    src: &gst::Element,
+    fd: std::os::fd::RawFd,
+    no: u32,
+    manter_vivo_ms: u32,
+) -> Result<(), Erro> {
+    if !definir(src, "fd", &fd.to_string()) {
+        return Err(Erro::Gst("pipewiresrc não aceitou o fd do portal".into()));
+    }
+    // `path` (id do nó) é o que funciona com o remote do portal.
+    if !definir(src, "path", &no.to_string()) {
+        definir(src, "target-object", &no.to_string());
+    }
+    if !definir(src, "min-buffers", "1") {
+        log::warn!("pipewiresrc sem min-buffers: a negociação de buffers pode falhar");
+    }
+    definir(src, "always-copy", "false");
+    // Reenvia o último quadro se o compositor ficar quieto (o "nada mudou").
+    definir(src, "keepalive-time", &manter_vivo_ms.to_string());
+    Ok(())
+}
+
 /// O ramo local na sintaxe do `gst-launch` (começa no `tee_video.`).
 fn ramo_local(cod: Codificador, l: &RamoLocal) -> String {
     let largura = l.largura.clamp(16, 1920);
-    let fps = l.fps.clamp(1, 60);
     let existe = |f: &str| gst::ElementFactory::find(f).is_some();
     // Na memória VA (vah264enc/vaapih264enc), a redução e a cópia para a memória comum
     // ficam na GPU, no mesmo elemento que a conversão do codificador usa.
@@ -731,13 +840,42 @@ fn ramo_local(cod: Codificador, l: &RamoLocal) -> String {
     };
     format!(
         "  tee_video. ! queue name=fila_local max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
-         videorate drop-only=true max-rate={fps} ! {reduzir} ! \
+         {reduzir} ! \
          video/x-raw,width={largura},pixel-aspect-ratio=1/1 ! videoconvert ! video/x-raw,format=RGBA ! \
          appsink name=saida_local sync=false max-buffers=1 drop=true emit-signals=false enable-last-sample=false"
     )
 }
 
-/// Liga a sonda (ligado/desligado) e a entrega do ramo local.
+/// Deixa passar no máximo `fps` quadros por segundo, pelo PTS (10 % de folga para o
+/// tremido de quem entrega no limite). Quadro sem PTS passa.
+#[derive(Debug)]
+struct LimiteFps {
+    intervalo_ns: u64,
+    ultimo: Option<u64>,
+}
+
+impl LimiteFps {
+    fn new(fps: u32) -> Self {
+        Self {
+            intervalo_ns: 900_000_000 / u64::from(fps.max(1)),
+            ultimo: None,
+        }
+    }
+
+    fn passa(&mut self, pts_ns: Option<u64>) -> bool {
+        let Some(pts) = pts_ns else { return true };
+        if let Some(u) = self.ultimo {
+            // PTS que volta (nova base de tempo) recomeça a contagem.
+            if pts >= u && pts - u < self.intervalo_ns {
+                return false;
+            }
+        }
+        self.ultimo = Some(pts);
+        true
+    }
+}
+
+/// Liga a sonda (ligado/desligado e limite de fps) e a entrega do ramo local.
 fn ligar_local(pipeline: &gst::Pipeline, l: RamoLocal) -> Result<(), Erro> {
     let fila = pipeline
         .by_name("fila_local")
@@ -746,8 +884,15 @@ fn ligar_local(pipeline: &gst::Pipeline, l: RamoLocal) -> Result<(), Erro> {
         .static_pad("sink")
         .ok_or_else(|| Erro::Gst("fila_local sem pad".into()))?;
     let ligado = l.ligado.clone();
-    pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
-        if ligado.load(Ordering::Relaxed) {
+    // Limite de fps pelo PTS, aqui na sonda, e não com `videorate`: os quadros do
+    // `pipewiresrc` vêm sem duração (taxa variável, framerate 0/1), e o `videorate
+    // drop-only max-rate` do GStreamer 1.24 aborta o processo inteiro nesse caso
+    // (gstvideorate.c:757, `g_assert (GST_BUFFER_DURATION_IS_VALID (outbuf))`).
+    let limite = Mutex::new(LimiteFps::new(l.fps.clamp(1, 60)));
+    pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+        let pts = info.buffer().and_then(|b| b.pts()).map(|t| t.nseconds());
+        if ligado.load(Ordering::Relaxed) && limite.lock().map(|mut l| l.passa(pts)).unwrap_or(true)
+        {
             gst::PadProbeReturn::Ok
         } else {
             // `Handled`, não `Drop`: o gstreamer-rs já tirou o buffer do `info` (e o solta
@@ -989,6 +1134,162 @@ mod testes {
         assert!(juntar_linhas(&d, 4, 3, 8).is_none());
         assert!(juntar_linhas(&d, 0, 3, 8).is_none());
         assert!(juntar_linhas(&d, 2, 4, 8).is_none());
+    }
+
+    #[test]
+    fn limite_fps_pelo_pts() {
+        let mut l = LimiteFps::new(15);
+        assert!(l.passa(Some(0)));
+        assert!(!l.passa(Some(30 * MS)));
+        assert!(l.passa(Some(61 * MS)));
+        // sem PTS: passa (não dá para medir)
+        assert!(l.passa(None));
+        // PTS que volta recomeça
+        assert!(l.passa(Some(10 * MS)));
+        assert!(!l.passa(Some(20 * MS)));
+    }
+
+    /// O `pipewiresrc` sai daqui com `min-buffers=1`: o padrão 8 do plugin 1.0.5 (o da
+    /// AppImage) não fecha com o KWin 6 (2 a 4 buffers) no PipeWire ≥ 1.5.81.
+    #[cfg(unix)]
+    #[test]
+    fn pipewiresrc_aceita_poucos_buffers() {
+        if crate::iniciar_gst().is_err() || !fabrica_existe("pipewiresrc") {
+            eprintln!("sem pipewiresrc aqui; pulando");
+            return;
+        }
+        let src = gst::ElementFactory::make("pipewiresrc").build().unwrap();
+        configurar_pipewiresrc(&src, 99, 42, 1000).unwrap();
+        assert_eq!(src.property::<i32>("min-buffers"), 1);
+        assert_eq!(src.property::<i32>("fd"), 99);
+        assert_eq!(
+            src.property::<Option<String>>("path").as_deref(),
+            Some("42")
+        );
+        assert!(!src.property::<bool>("always-copy"));
+        assert_eq!(src.property::<i32>("keepalive-time"), 1000);
+    }
+
+    #[test]
+    fn erros_explicados_pela_origem() {
+        if crate::iniciar_gst().is_err() {
+            return;
+        }
+        let e = gst::glib::Error::new(
+            gst::ResourceError::Failed,
+            "error alloc buffers: Argumento inválido",
+        );
+        let el = gst::ElementFactory::make("identity")
+            .name("fonte_video")
+            .build()
+            .unwrap();
+        let x = explicar_erro(Some(el.upcast_ref()), &e);
+        assert!(x.captura);
+        assert!(
+            x.texto.starts_with("A fonte de vídeo falhou"),
+            "{}",
+            x.texto
+        );
+        if fabrica_existe("pipewiresrc") {
+            let el = gst::ElementFactory::make("pipewiresrc")
+                .name("fonte_video")
+                .build()
+                .unwrap();
+            let x = explicar_erro(Some(el.upcast_ref()), &e);
+            assert!(x.texto.contains("combinar os buffers"), "{}", x.texto);
+            assert!(x.texto.contains("error alloc buffers"), "{}", x.texto);
+        }
+        let el = gst::ElementFactory::make("identity")
+            .name("codificador")
+            .build()
+            .unwrap();
+        let x = explicar_erro(Some(el.upcast_ref()), &e);
+        assert!(!x.captura);
+        assert!(
+            x.texto.starts_with("O codificador identity falhou"),
+            "{}",
+            x.texto
+        );
+    }
+
+    /// Quando a pipeline não sobe, o erro diz de onde veio (a fonte) e o porquê.
+    #[test]
+    fn falha_ao_subir_diz_o_motivo() {
+        if crate::iniciar_gst().is_err() || !fabrica_existe("v4l2src") || !fabrica_existe("x264enc")
+        {
+            eprintln!("sem v4l2src/x264enc aqui; pulando");
+            return;
+        }
+        let cfg = ConfigPipeline {
+            video: Some(FonteVideo::V4l2 {
+                dispositivo: "/dev/bifrost-nao-existe".into(),
+            }),
+            audio: Some(FonteAudio::Teste { frequencia: 440.0 }),
+            codificador: Some(Codificador::X264),
+            ..Default::default()
+        };
+        match Pipeline::iniciar(cfg) {
+            Err(Erro::Captura(t)) => assert!(t.starts_with("A câmera não abriu"), "{t}"),
+            Err(e) => panic!("erro sem o motivo da fonte: {e}"),
+            Ok(_) => panic!("subiu com um dispositivo que não existe"),
+        }
+    }
+
+    /// A montagem que falha leva a pipeline para NULL e espera as threads antes de
+    /// soltar: na 0.2.1 a tela falhava na subida para PLAYING e a pipeline era solta em
+    /// READY ("Trying to dispose element ..., but it is in READY instead of the NULL
+    /// state", um GStreamer-CRITICAL por elemento), com a thread do bus rodando para
+    /// sempre.
+    #[test]
+    fn montagem_que_falha_solta_em_null() {
+        if crate::iniciar_gst().is_err() {
+            return;
+        }
+        let p = gst::parse::launch("videotestsrc name=f is-live=true ! fakesink name=s")
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+        p.set_state(gst::State::Ready).unwrap();
+        let f = p.by_name("f").unwrap();
+        let s = p.by_name("s").unwrap();
+        assert_eq!(f.current_state(), gst::State::Ready);
+        let parar = Arc::new(AtomicBool::new(false));
+        let terminou = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let parar = parar.clone();
+            let terminou = terminou.clone();
+            std::thread::spawn(move || {
+                while !parar.load(Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                terminou.store(true, Ordering::Relaxed);
+            })
+        };
+        drop(Montagem {
+            pipeline: p.clone(),
+            parar,
+            threads: vec![thread],
+            pronta: false,
+        });
+        assert!(
+            terminou.load(Ordering::Relaxed),
+            "a thread não terminou no drop"
+        );
+        assert_eq!(f.current_state(), gst::State::Null);
+        assert_eq!(s.current_state(), gst::State::Null);
+
+        // Pronta: o drop da montagem não mexe na pipeline (ela é do `Pipeline`).
+        p.set_state(gst::State::Ready).unwrap();
+        let mut m = Montagem {
+            pipeline: p.clone(),
+            parar: Arc::new(AtomicBool::new(false)),
+            threads: Vec::new(),
+            pronta: false,
+        };
+        assert!(m.pronta().is_empty());
+        drop(m);
+        assert_eq!(f.current_state(), gst::State::Ready);
+        p.set_state(gst::State::Null).unwrap();
     }
 
     /// O ramo local entrega RGBA pequeno na proporção da fonte, para quando é desligado,

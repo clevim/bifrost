@@ -86,6 +86,9 @@ pub trait ControleCodificador: Send + Sync {
 pub enum Erro {
     #[error("GStreamer: {0}")]
     Gst(String),
+    /// A fonte (tela, câmera, som) não abriu ou parou; o texto já é para a pessoa ler.
+    #[error("{0}")]
+    Captura(String),
     #[error("nenhum codificador H.264 funciona nesta máquina")]
     SemCodificador,
     #[error("nenhum decodificador H.264 funciona nesta máquina")]

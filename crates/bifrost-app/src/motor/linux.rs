@@ -698,7 +698,11 @@ async fn subir_pipeline(
     tokio::task::spawn_blocking(move || Pipeline::iniciar(cfg))
         .await
         .map_err(|e| e.to_string())?
-        .map_err(|e| format!("Não deu para codificar: {e}"))
+        .map_err(|e| match e {
+            // A fonte (tela, câmera, som) falhou: o texto já diz qual e por quê.
+            bifrost_media::Erro::Captura(t) => t,
+            e => format!("Não deu para codificar: {e}"),
+        })
 }
 
 /// O ramo do tile próprio passa pela GPU com este codificador (ver `ramo_local` na
@@ -1164,8 +1168,9 @@ impl Transmissao {
                     bytes_antes = agora;
                     let assistindo = transmissor.espectadores();
                     if let Some(e) = pipeline.erro() {
-                        enviar(EventoTransmissao::Erro(format!("A codificação parou: {e}")));
-                        return format!("a codificação parou: {e}");
+                        // O texto diz de onde veio (a captura ou o codificador).
+                        enviar(EventoTransmissao::Erro(format!("A transmissão parou. {e}")));
+                        return format!("a pipeline parou: {e}");
                     }
                     enviar(EventoTransmissao::Medidas(Medidas {
                         resolucao: self.resolucao,

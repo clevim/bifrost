@@ -22,6 +22,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  # PipeWire novo (série do Arch) para os testes da tela; ver o job de testes.
+  PIPEWIRE_NOVO: "1.6.12"
 
 jobs:
   testes:
@@ -45,7 +47,29 @@ jobs:
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
             gstreamer1.0-plugins-ugly gstreamer1.0-libav \
-            libxkbcommon-dev libwayland-dev libvulkan-dev mesa-vulkan-drivers cmake pkg-config
+            libxkbcommon-dev libwayland-dev libvulkan-dev mesa-vulkan-drivers cmake pkg-config \
+            pipewire gstreamer1.0-pipewire libpipewire-0.3-dev meson ninja-build
+      # O PipeWire do Arch/CachyOS (1.6) recusa a negociação de buffers que o 1.0.5 do
+      # Ubuntu aceitava ("error alloc buffers: Invalid argument" com o KWin 6). Os testes
+      # da tela rodam contra os dois: o do sistema (no `cargo test`) e este.
+      - name: PipeWire novo para os testes da tela (cache)
+        id: pw-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/pipewire-${{ env.PIPEWIRE_NOVO }}
+          key: pipewire-${{ env.PIPEWIRE_NOVO }}-ubuntu-24.04
+      - name: Compilar o PipeWire novo
+        if: steps.pw-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL "https://gitlab.freedesktop.org/pipewire/pipewire/-/archive/${PIPEWIRE_NOVO}/pipewire-${PIPEWIRE_NOVO}.tar.gz" \
+            | tar -xz -C /tmp
+          cd /tmp/pipewire-${PIPEWIRE_NOVO}
+          meson setup build --prefix="$HOME/pipewire-${PIPEWIRE_NOVO}" --buildtype=release \
+            -Dauto_features=disabled -Dsession-managers=[] -Dexamples=disabled -Dtests=disabled \
+            -Dman=disabled -Ddocs=disabled -Dgstreamer=disabled -Dpipewire-alsa=disabled \
+            -Dpipewire-jack=disabled -Dpipewire-v4l2=disabled -Ddbus=disabled -Dflatpak=disabled \
+            -Dspa-plugins=enabled -Dsupport=enabled -Dvideoconvert=enabled -Dvideotestsrc=enabled
+          ninja -C build install
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -54,6 +78,12 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Testes
         run: cargo test --workspace --locked
+      - name: Testes da tela contra o PipeWire novo
+        env:
+          BIFROST_TESTE_PIPEWIRE_OBRIGATORIO: "1"
+        run: |
+          export BIFROST_TESTE_PIPEWIRE="$HOME/pipewire-${PIPEWIRE_NOVO}"
+          cargo test -p bifrost-media --locked --test tela_pipewire
 
   linux:
     name: Linux (AppImage e .deb)
