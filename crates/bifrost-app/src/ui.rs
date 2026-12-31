@@ -4,7 +4,7 @@
 use std::time::Instant;
 
 use iced::widget::{
-    button, canvas, center, column, container, image, mouse_area, opaque, responsive, row,
+    button, canvas, center, column, container, hover, image, mouse_area, opaque, responsive, row,
     scrollable, shader, slider, space, stack, svg, text, text_input, tooltip, Id,
 };
 use iced::{window, Alignment, Color, Element, Fill, Padding, Size};
@@ -315,16 +315,14 @@ fn entrada<'a>(app: &'a App, e: &'a Entrada) -> El<'a> {
     form = form.push(botoes);
 
     if let Some(u) = &app.cfg.ultima_sala {
-        let dono = if u.convite_emissor.is_some() {
-            " (sua)"
+        let qual = if u.convite_emissor.is_some() {
+            "Sua última sala"
         } else {
-            ""
+            "Última sala"
         };
         form = form.push(
             row![
-                text(format!("Última sala: {}{dono}", u.sala))
-                    .size(13.5)
-                    .color(tema::APAGADO),
+                text(qual).size(13.5).color(tema::APAGADO),
                 space::horizontal(),
                 button(text("Entrar de novo").size(13.5).font(tema::FONTE_600))
                     .padding(0)
@@ -511,7 +509,10 @@ fn medidas_texto(s: &Sala) -> (String, Color) {
         Conexao::Conectando(1) => ("conectando…".into(), tema::APAGADO),
         Conexao::Conectando(n) => (format!("reconectando… (tentativa {n})"), tema::ALERTA),
         Conexao::NaSala => (
-            format!("sala {} · {} na sala", s.destino.sala, s.gente().len()),
+            match s.gente().len() {
+                0 | 1 => "só você na sala".into(),
+                n => format!("{n} na sala"),
+            },
             tema::APAGADO,
         ),
         Conexao::Caiu(_) => ("sem conexão, tentando de novo…".into(), tema::ALERTA),
@@ -529,12 +530,16 @@ fn cabecalho<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
     let mut barra = row![
         logo_canvas(app, 34.0, 22.0, s.eu.no_ar(), s.ar_mudou),
         text("Bifröst").size(16.5).font(tema::FONTE_600),
-        text(med)
-            .size(12.5)
-            .color(cor)
-            .font(tema::FONTE_500)
-            .wrapping(text::Wrapping::None),
-        space::horizontal(),
+        // `Fill` e cortado: na janela estreita quem cede é o texto, não os botões
+        container(
+            text(med)
+                .size(12.5)
+                .color(cor)
+                .font(tema::FONTE_500)
+                .wrapping(text::Wrapping::None)
+        )
+        .width(Fill)
+        .clip(true),
     ]
     .spacing(10)
     .align_y(Alignment::Center);
@@ -1094,7 +1099,11 @@ fn ao_vivo_compacto<'a>(s: &'a Sala) -> El<'a> {
     let outras: Vec<_> = s.outras().collect();
     let mut c = column![rotulo(format!("Ao vivo ({})", outras.len()))].spacing(6);
     if outras.is_empty() {
-        c = c.push(text("Ninguém transmitindo.").size(13).color(tema::APAGADO));
+        c = c.push(
+            text("Nenhuma outra transmissão.")
+                .size(13)
+                .color(tema::APAGADO),
+        );
         return c.into();
     }
     for (emissor, t) in outras {
@@ -1383,6 +1392,7 @@ fn palco_grafo<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
         radial,
         reduzir: app.reduzir,
         pausado,
+        fps: if s.eu.no_ar() { 30.0 } else { 60.0 },
     };
 
     let mut camadas = stack![
@@ -1478,9 +1488,9 @@ fn dock_inferior<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
         pilula_acao(
             &icones::CAM,
             if s.eu.camera.no_ar() {
-                "Fechar câm"
+                "Fechar câmera"
             } else if matches!(s.eu.camera.estado, EstadoEu::Abrindo(_)) {
-                "Cancelar câm"
+                "Cancelar câmera"
             } else {
                 "Câmera"
             },
@@ -1800,11 +1810,17 @@ fn tile_proprio<'a>(
         .unwrap_or(tema::GEADA);
     let alvo = AlvoTile::Propria(fonte);
     let compacto = modo == ModoTile::Tira;
+    let nome = if v.camera { "Sua câmera" } else { "Sua tela" };
+    let pausado = match modo {
+        ModoTile::Solta(_, j) => j.minimizada,
+        _ => app.minimizada,
+    };
     let imagem = shader(video::Tela {
         painel: v.painel,
         criado: v.desde,
         espelhar: v.camera,
         reduzir: app.reduzir,
+        pausado,
     })
     .width(Fill)
     .height(Fill);
@@ -1885,7 +1901,7 @@ fn tile_proprio<'a>(
             border: iced::border::rounded(4),
             ..Default::default()
         }),
-        text(if v.camera { "Sua câmera" } else { "Sua tela" })
+        text(nome)
             .size(if compacto { 12.5 } else { 14.0 })
             .font(tema::FONTE_600)
             .wrapping(text::Wrapping::None),
@@ -1919,18 +1935,16 @@ fn tile_proprio<'a>(
         .width(Fill)
         .style(tema::barra_tile);
 
-    let destacado = s.destaque == Some(alvo) && modo == ModoTile::Palco;
-    container(stack![imagem, column![space::vertical(), barra]])
-        .width(Fill)
-        .height(Fill)
-        .padding(if matches!(modo, ModoTile::Solta(_, _) | ModoTile::Cheia) {
-            0
-        } else {
-            1
-        })
-        .clip(true)
-        .style(tema::moldura_tile(destacado))
-        .into()
+    envolver_tile(
+        app,
+        s,
+        alvo,
+        modo,
+        stack![imagem],
+        nome,
+        barra.into(),
+        false,
+    )
 }
 
 fn medidas_tile(t: &Tile) -> String {
@@ -1964,11 +1978,16 @@ fn tile_remoto<'a>(app: &'a App, s: &'a Sala, t: &'a Tile, modo: ModoTile) -> El
     let e = t.emissor;
     let alvo = AlvoTile::Remoto(e);
     let compacto = modo == ModoTile::Tira;
+    let pausado = match modo {
+        ModoTile::Solta(_, j) => j.minimizada,
+        _ => app.minimizada,
+    };
     let imagem = shader(video::Tela {
         painel: t.painel.clone(),
         criado: t.criado,
         espelhar: false,
         reduzir: app.reduzir,
+        pausado,
     })
     .width(Fill)
     .height(Fill);
@@ -2089,14 +2108,19 @@ fn tile_remoto<'a>(app: &'a App, s: &'a Sala, t: &'a Tile, modo: ModoTile) -> El
 
     if !compacto {
         linha = linha.push(
-            text(medidas_tile(t))
-                .size(12)
-                .color(if matches!(t.estado, EstadoTile::Erro(_)) {
-                    tema::ERRO
-                } else {
-                    tema::MEDIDAS
-                })
-                .wrapping(text::Wrapping::None),
+            // sem imagem, o estado já está escrito no meio do tile
+            text(if t.estado == EstadoTile::Recebendo {
+                medidas_tile(t)
+            } else {
+                String::new()
+            })
+            .size(12)
+            .color(if matches!(t.estado, EstadoTile::Erro(_)) {
+                tema::ERRO
+            } else {
+                tema::MEDIDAS
+            })
+            .wrapping(text::Wrapping::None),
         );
     }
     linha = linha.push(space::horizontal()).push(controles);
@@ -2127,7 +2151,6 @@ fn tile_remoto<'a>(app: &'a App, s: &'a Sala, t: &'a Tile, modo: ModoTile) -> El
             .center(Fill),
         );
     }
-    camadas = camadas.push(column![space::vertical(), barra]);
     if t.com_som && !t.mudo {
         camadas = camadas.push(column![
             space::vertical(),
@@ -2139,8 +2162,72 @@ fn tile_remoto<'a>(app: &'a App, s: &'a Sala, t: &'a Tile, modo: ModoTile) -> El
             .height(2)
         ]);
     }
+    // sem imagem, os controles ficam à vista: é a hora de fechar ou esperar
+    let sempre = t.estado != EstadoTile::Recebendo;
+    envolver_tile(app, s, alvo, modo, camadas, nome, barra.into(), sempre)
+}
+
+/// Quanto tempo de mouse parado esconde os controles na tela cheia.
+const PARADO: f32 = 2.5;
+
+/// A moldura comum dos tiles: a barra só com o mouse em cima (na tela cheia, some junto
+/// com o cursor quando ele para), o nome sempre à vista quando há mais de uma imagem, e
+/// dois cliques para a tela cheia.
+#[allow(clippy::too_many_arguments)]
+fn envolver_tile<'a>(
+    app: &'a App,
+    s: &'a Sala,
+    alvo: AlvoTile,
+    modo: ModoTile,
+    imagem: iced::widget::Stack<'a, Message>,
+    nome: &'a str,
+    barra: El<'a>,
+    sempre: bool,
+) -> El<'a> {
+    let compacto = modo == ModoTile::Tira;
+    let (cheia, alternar) = match modo {
+        ModoTile::Solta(wid, j) => (j.cheia, Message::TelaCheiaJanela(wid)),
+        ModoTile::Cheia => (true, Message::TelaCheia(alvo)),
+        ModoTile::Palco | ModoTile::Tira => (false, Message::TelaCheia(alvo)),
+    };
+    let parado = cheia && movimento::decorrido(app.mexeu, app.agora) > PARADO;
+    let embaixo = |e: El<'a>| column![space::vertical(), e];
+
+    let corpo = if sempre {
+        hover(imagem.push(embaixo(barra)), space())
+    } else {
+        let com_nome = compacto || (modo == ModoTile::Palco && s.tiles_no_palco() > 1);
+        let base = imagem.push(com_nome.then(|| {
+            embaixo(
+                container(
+                    text(nome)
+                        .size(if compacto { 12.0 } else { 13.0 })
+                        .font(tema::FONTE_600)
+                        .wrapping(text::Wrapping::None),
+                )
+                .padding([3, 8])
+                .style(tema::nome_tile)
+                .into(),
+            )
+            .padding(6)
+        }));
+        let barra: El<'a> = if parado {
+            space().into()
+        } else {
+            embaixo(barra).into()
+        };
+        hover(base, barra)
+    };
+
+    let mut area = mouse_area(corpo).on_double_click(alternar);
+    if cheia {
+        area = area.on_move(|_| Message::MouseMexeu);
+    }
+    if parado {
+        area = area.interaction(iced::mouse::Interaction::Hidden);
+    }
     let destacado = s.destaque == Some(alvo) && modo == ModoTile::Palco;
-    container(camadas)
+    container(area)
         .width(Fill)
         .height(Fill)
         .padding(if matches!(modo, ModoTile::Solta(_, _) | ModoTile::Cheia) {

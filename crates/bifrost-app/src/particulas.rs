@@ -1,7 +1,7 @@
 //! Fundo do palco: as partículas do `bifrost-fx` dentro do widget `shader` do iced.
 //!
-//! - O widget pede o próximo quadro sozinho (`Action::request_redraw` no
-//!   `RedrawRequested`), sem mandar mensagem: a interface não é reconstruída a cada
+//! - O widget pede o próximo quadro sozinho (`Action::request_redraw_at` no
+//!   `RedrawRequested`, no ritmo das partículas e não no do monitor), sem mandar mensagem: a interface não é reconstruída a cada
 //!   quadro, só redesenhada.
 //! - O fps das partículas é separado do da tela ([`bifrost_fx::Config::fps_max`]): entre
 //!   dois quadros de partículas o `bifrost-fx` só recompõe a última imagem.
@@ -59,6 +59,12 @@ pub struct Estado {
 /// de 0,35 s até < 0,002: ~2,2 s), com folga.
 const PARAR_REDUZIDO: Duration = Duration::from_millis(2600);
 
+/// Quanto esperar para o próximo quadro a `fps`. Um pouco menos que o intervalo: pedir em
+/// cima da hora num monitor de 60 Hz perderia o quadro e cairia para 30.
+pub fn ate_o_proximo(fps: f32) -> Duration {
+    Duration::from_secs_f32(0.75 / fps.max(1.0))
+}
+
 impl<M> shader::Program<M> for Fundo {
     type State = Estado;
     type Primitive = Primitivo;
@@ -103,7 +109,7 @@ impl<M> shader::Program<M> for Fundo {
                         return None;
                     }
                 }
-                Some(Action::request_redraw())
+                Some(Action::request_redraw_at(*agora + ate_o_proximo(self.fps)))
             }
             _ => None,
         }

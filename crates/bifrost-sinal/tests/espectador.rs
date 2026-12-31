@@ -9,8 +9,8 @@
 //!   Receptor B ◀════ mídia P2P (UDP 127.0.0.1) ════ Transmissor B
 //! ```
 //!
-//! Confere quadros RGBA decodificados do tamanho de cada transmissão, som decodificado
-//! (nível do VU acima do silêncio) nas duas, e mede a latência captura → quadro RGBA
+//! Confere quadros NV12 decodificados do tamanho de cada transmissão, som decodificado
+//! (nível do VU acima do silêncio) nas duas, e mede a latência captura → quadro NV12
 //! pronto (mesmo processo, mesmo relógio monotônico).
 
 use std::collections::HashMap;
@@ -293,9 +293,9 @@ async fn espectador_nativo_assiste_duas_transmissoes() {
                     if !s.tamanhos.contains(&(q.largura, q.altura)) {
                         s.tamanhos.push((q.largura, q.altura));
                     }
-                    s.bytes_ok = q.rgba.len() == (q.largura * q.altura * 4) as usize
+                    s.bytes_ok = q.nv12.len() == (q.largura * q.altura * 3 / 2) as usize
                         && (q.largura, q.altura) == tam;
-                    let h = hash(&q.rgba);
+                    let h = hash(&q.nv12);
                     match s.primeiro_hash {
                         None => s.primeiro_hash = Some(h),
                         Some(p) if p != h => s.variou = true,
@@ -344,7 +344,7 @@ async fn espectador_nativo_assiste_duas_transmissoes() {
     eprintln!("espectador: entrar → as duas no ar: {:?}", t_assistir - t0);
     for ((nome, tam, erro), v) in erros.iter().zip(&vistos) {
         eprintln!(
-            "{nome} {}×{}: {} quadros RGBA {:?}, primeiro em {:?} depois de assistir; \
+            "{nome} {}×{}: {} quadros NV12 {:?}, primeiro em {:?} depois de assistir; \
              nível de som máx {:.2} ({} medidas)",
             tam.0,
             tam.1,
@@ -355,7 +355,7 @@ async fn espectador_nativo_assiste_duas_transmissoes() {
             v.niveis.len()
         );
         eprintln!(
-            "{nome}: captura → quadro RGBA pronto: {}",
+            "{nome}: captura → quadro NV12 pronto: {}",
             percentis(v.latencias.clone())
         );
         if let Some(e) = v.estatisticas.last() {
@@ -367,7 +367,7 @@ async fn espectador_nativo_assiste_duas_transmissoes() {
         assert!(v.conectado, "{nome}: o receptor não conectou");
         assert!(v.primeiro_quadro.is_some(), "{nome}: sem PrimeiroQuadro");
         assert_eq!(v.tamanhos, vec![*tam], "{nome}: tamanho errado");
-        assert!(v.bytes_ok, "{nome}: RGBA com tamanho errado");
+        assert!(v.bytes_ok, "{nome}: NV12 com tamanho errado");
         assert!(v.variou, "{nome}: o vídeo não mudou (a bola devia andar)");
         assert!(v.quadros >= 90, "{nome}: poucos quadros: {}", v.quadros);
         // Seno com volume 0,3 ≈ -10 dB de pico.

@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! UDP (um socket) ─▶ str0m (recvonly: H.264 + Opus estéreo + microfone)
-//!     vídeo ─▶ appsrc ─▶ h264parse ─▶ decodificador ─▶ videoconvert ─▶ RGBA ─▶ appsink ─▶ quadros()
+//!     vídeo ─▶ appsrc ─▶ h264parse ─▶ decodificador ─▶ videoconvert ─▶ NV12 ─▶ appsink ─▶ quadros()
 //!     áudio ─▶ appsrc ─▶ opusdec ─▶ level (VU) ─▶ volume ─▶ saída de som
 //!               (sem `use-inband-fec`: o opusdec põe 120 ms de latência com ele ligado)
 //!     microfone ─▶ appsrc ─▶ opusdec ─▶ level ─▶ volume ─▶ saída de som
@@ -18,8 +18,12 @@
 //!
 //! [`melhor_decodificador`] testa de verdade, na ordem `nvh264dec`, `vah264dec`,
 //! `vaapih264dec`, `avdec_h264` (e `openh264dec` por último): o que existir E
-//! decodificar uma amostra H.264 embutida (128×96) até RGBA vence. O resultado fica
+//! decodificar uma amostra H.264 embutida (128×96) até NV12 vence. O resultado fica
 //! guardado para o processo todo ([`preparar`] adianta o teste).
+//!
+//! O quadro sai em NV12 (o que o decodificador já entrega): converter para RGBA na CPU
+//! custava uns 5 ms por quadro 1080p e 2,7 vezes mais bytes para a GPU, que faz essa conta
+//! de graça no shader do tile.
 //!
 //! # Sincronia de áudio e vídeo
 //!
@@ -28,7 +32,9 @@
 //! duas faixas do mesmo emissor dividem o mesmo relógio NTP, então o mesmo atraso de
 //! reprodução `D` posto sobre os dois deixa som e imagem alinhados. `D` é o maior
 //! trânsito (chegada − captura) dos últimos 2 s mais uma margem pequena: sobe na hora
-//! quando a rede piora e desce devagar (0,05 ms por pacote) quando melhora. Antes do
+//! quando a rede piora e desce devagar (0,05 ms por pacote) quando melhora; se sobrou
+//! mais de 0,3 s (uma travada da rede), salta de volta ao vivo em vez de levar minutos.
+//! Antes do
 //! primeiro SR, a chegada faz o papel da captura. A pipeline usa o relógio monotônico
 //! do sistema (o mesmo de [`crate::agora_ns`]), então o `PTS` dado ao GStreamer é
 //! "captura + D" em tempo de execução da pipeline, e os sinks (com `sync=true`) tocam
@@ -52,6 +58,7 @@ use gst::prelude::*;
 use gstreamer as gst;
 use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
+use gstreamer_video::VideoFrameExt;
 use str0m::change::{SdpAnswer, SdpPendingOffer};
 use str0m::media::{Direction, KeyframeRequestKind, MediaData, MediaKind, Mid};
 use str0m::net::{Protocol, Receive};
@@ -80,6 +87,8 @@ const JANELA_TRANSITO_NS: u64 = 2_000_000_000;
 const MARGEM_NS: i64 = 5_000_000;
 /// Quanto o atraso de reprodução desce por pacote quando a rede melhora.
 const DESCIDA_NS: i64 = 50_000;
+/// Sobra de atraso que não vale a pena descer devagar: salta (perde-se esse pedaço).
+const SALTO_NS: i64 = 300_000_000;
 /// Ordem de preferência dos decodificadores H.264.
 pub const DECODIFICADORES: [&str; 6] = [
     "nvh264dec",
@@ -113,13 +122,24 @@ impl Default for ConfigReceptor {
     }
 }
 
+/// Como o YUV do quadro vira RGB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CorYuv {
+    /// BT.709 (vídeo HD); senão, BT.601.
+    pub bt709: bool,
+    /// Faixa completa (0–255); senão, a de vídeo (16–235).
+    pub completa: bool,
+}
+
 /// Um quadro decodificado.
 #[derive(Clone)]
 pub struct QuadroVideo {
     pub largura: u32,
     pub altura: u32,
-    /// RGBA8, linhas contíguas (`largura * 4` bytes por linha).
-    pub rgba: Arc<[u8]>,
+    /// NV12 contíguo: o plano Y (`largura` bytes por linha) e depois o UV
+    /// (`2 * largura.div_ceil(2)` bytes por linha, `altura.div_ceil(2)` linhas).
+    pub nv12: Arc<[u8]>,
+    pub cor: CorYuv,
     /// Instante de captura estimado no relógio monotônico desta máquina
     /// ([`crate::agora_ns`]); vem do relógio do emissor pelo RTCP SR (entre máquinas,
     /// tão bom quanto o acerto dos relógios). Antes do primeiro SR, a chegada.
@@ -131,7 +151,7 @@ impl std::fmt::Debug for QuadroVideo {
         f.debug_struct("QuadroVideo")
             .field("largura", &self.largura)
             .field("altura", &self.altura)
-            .field("bytes", &self.rgba.len())
+            .field("bytes", &self.nv12.len())
             .field("pts_ns", &self.pts_ns)
             .finish()
     }
@@ -172,7 +192,7 @@ pub enum EventoReceptor {
     NivelAudio(f32),
 }
 
-/// Testa (de verdade) se `fabrica` decodifica H.264 até RGBA nesta máquina.
+/// Testa (de verdade) se `fabrica` decodifica H.264 até NV12 nesta máquina.
 pub fn testar_decodificador(fabrica: &str) -> bool {
     static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
@@ -201,7 +221,7 @@ fn testar_sem_cache(fabrica: &str) -> bool {
     }
     let desc = format!(
         "appsrc name=s format=time caps=video/x-h264,stream-format=byte-stream,alignment=au ! \
-         h264parse ! {fabrica} ! videoconvert ! video/x-raw,format=RGBA ! \
+         h264parse ! {fabrica} ! videoconvert ! video/x-raw,format=NV12 ! \
          appsink name=k sync=false enable-last-sample=false"
     );
     let Ok(p) = gst::parse::launch(&desc) else {
@@ -348,7 +368,7 @@ impl Midia {
         let desc = format!(
             "appsrc name=v format=time is-live=true do-timestamp=false block=false \
              caps=video/x-h264,stream-format=byte-stream,alignment=au ! \
-             h264parse ! {decodificador} name=dec ! videoconvert ! video/x-raw,format=RGBA ! \
+             h264parse ! {decodificador} name=dec ! videoconvert ! video/x-raw,format=NV12 ! \
              appsink name=quadros sync=true max-buffers=1 drop=true enable-last-sample=false qos=false \
              {} {}",
             ramo_audio("a"),
@@ -418,7 +438,7 @@ impl Midia {
                 gst_app::AppSinkCallbacks::builder()
                     .new_sample(move |s| {
                         let amostra = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                        if let Some(q) = quadro_rgba(&amostra, &capturas) {
+                        if let Some(q) = quadro_nv12(&amostra, &capturas) {
                             let agora = agora_ns();
                             comp.quadros.fetch_add(1, Ordering::Relaxed);
                             comp.atraso_soma
@@ -475,29 +495,34 @@ impl Drop for Midia {
     }
 }
 
-/// Copia a amostra para RGBA contíguo.
-fn quadro_rgba(
+/// Copia a amostra para NV12 contíguo.
+fn quadro_nv12(
     amostra: &gst::Sample,
     capturas: &Mutex<VecDeque<(u64, u64)>>,
 ) -> Option<QuadroVideo> {
     let info = gst_video::VideoInfo::from_caps(amostra.caps()?).ok()?;
     let buf = amostra.buffer()?;
     let pts = buf.pts().map(|p| p.nseconds());
-    let mapa = buf.map_readable().ok()?;
+    // O `VideoFrameRef` respeita o `VideoMeta` (passo e posição reais dos planos).
+    let quadro = gst_video::VideoFrameRef::from_buffer_ref_readable(buf, &info).ok()?;
     let (l, a) = (info.width(), info.height());
-    let linha = l as usize * 4;
-    let passo = usize::try_from(*info.stride().first()?).ok()?;
-    let inicio = *info.offset().first()?;
-    let dados = mapa.as_slice();
-    let rgba: Arc<[u8]> = if passo == linha && inicio == 0 && dados.len() >= linha * a as usize {
-        Arc::from(&dados[..linha * a as usize])
-    } else {
-        let mut v = Vec::with_capacity(linha * a as usize);
-        for y in 0..a as usize {
-            let ini = inicio + y * passo;
-            v.extend_from_slice(dados.get(ini..ini + linha)?);
+    let (lc, ac) = (l.div_ceil(2) as usize * 2, a.div_ceil(2) as usize);
+    let mut nv12 = Vec::with_capacity(l as usize * a as usize + lc * ac);
+    for (plano, linha, linhas) in [(0, l as usize, a as usize), (1, lc, ac)] {
+        let passo = usize::try_from(*quadro.plane_stride().get(plano as usize)?).ok()?;
+        let dados = quadro.plane_data(plano).ok()?;
+        if passo == linha {
+            nv12.extend_from_slice(dados.get(..linha * linhas)?);
+        } else {
+            for y in 0..linhas {
+                nv12.extend_from_slice(dados.get(y * passo..y * passo + linha)?);
+            }
         }
-        Arc::from(v)
+    }
+    let cor = info.colorimetry();
+    let cor = CorYuv {
+        bt709: cor.matrix() == gst_video::VideoColorMatrix::Bt709,
+        completa: cor.range() == gst_video::VideoColorRange::Range0_255,
     };
     let pts_ns = {
         let mut c = capturas.lock().unwrap_or_else(|e| e.into_inner());
@@ -513,7 +538,8 @@ fn quadro_rgba(
     Some(QuadroVideo {
         largura: l,
         altura: a,
-        rgba,
+        nv12: nv12.into(),
+        cor,
         pts_ns,
     })
 }
@@ -775,7 +801,7 @@ impl Sincronia {
             .unwrap_or(transito)
             + MARGEM_NS;
         let d = match self.atraso {
-            Some(d) if alvo <= d => d - (d - alvo).min(DESCIDA_NS),
+            Some(d) if alvo <= d && d - alvo <= SALTO_NS => d - (d - alvo).min(DESCIDA_NS),
             _ => alvo,
         };
         self.atraso = Some(d);
@@ -1096,6 +1122,12 @@ impl Laco {
                     })
                     .map(|d| d.as_secs_f32() * 1000.0);
                 let r = self.comp.resolucao.load(Ordering::Relaxed);
+                log::debug!(
+                    "receptor: {fps:.0} qps, {kbps} kbit/s, captura até a tela {atraso_ms:?} ms, \
+                     espera {:?} ms, perda {:?}",
+                    self.sinc.atraso.map(|d| d / 1_000_000),
+                    s.ingress_loss_fraction
+                );
                 self.avisar(EventoReceptor::Estatistica(EstatisticaReceptor {
                     fps,
                     kbps,
@@ -1171,6 +1203,11 @@ impl Laco {
             log::debug!("receptor: quadro antes do começo da pipeline; descartado");
             return;
         };
+        // Som que cai antes do que já foi tocado (salto de volta ao vivo): fica de fora. O
+        // vídeo não pode pular quadros (são a referência dos próximos): passa correndo.
+        if faixa != 0 && self.sinc.ultimo_pts[faixa].is_some_and(|u| pts <= u) {
+            return;
+        }
         let pts = self.sinc.crescente(faixa, pts);
         let mut b = gst::Buffer::from_slice(d.data.clone());
         if let Some(bm) = b.get_mut() {
@@ -1331,6 +1368,13 @@ mod testes {
         let t = base + 3_000_000_000;
         let r = s.reproducao(t as i64, t + 3_000_000);
         assert_eq!(r - t as i64, 40_000_000 + MARGEM_NS - DESCIDA_NS);
+        // Travada de 5 s: o atraso sobe junto; passada a janela, volta ao vivo de uma vez.
+        let t = base + 10_000_000_000;
+        let r = s.reproducao(t as i64, t + 5_000_000_000);
+        assert_eq!(r - t as i64, 5_000_000_000 + MARGEM_NS);
+        let t = base + 20_000_000_000;
+        let r = s.reproducao(t as i64, t + 3_000_000);
+        assert_eq!(r - t as i64, 3_000_000 + MARGEM_NS);
         assert_eq!(s.crescente(0, 10), 10);
         assert_eq!(s.crescente(0, 5), 11);
     }

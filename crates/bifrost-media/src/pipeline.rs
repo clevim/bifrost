@@ -229,6 +229,13 @@ impl Deduplicador {
         self.ultimo_hash = hash;
         Decisao::Passa
     }
+
+    /// Esquece o último quadro (ao retomar a codificação depois de uma pausa sem
+    /// espectadores, o próximo quadro passa na hora mesmo que a tela esteja parada).
+    pub fn reiniciar(&mut self) {
+        self.ultimo_hash = None;
+        self.ultimo_pts = None;
+    }
 }
 
 /// Intervalo mínimo entre dois quadros-chave pedidos ao codificador.
@@ -286,6 +293,12 @@ struct Interno {
     pipeline: gst::Pipeline,
     codificador: Option<(Codificador, gst::Element)>,
     limite_chave: Arc<Mutex<LimiteChave>>,
+    /// Codificação ligada (há quem receba) ou pausada (0 espectadores).
+    ativo: Arc<AtomicBool>,
+    /// Pediu para zerar o deduplicador no próximo quadro (retomada após pausa).
+    reiniciar_dedup: Arc<AtomicBool>,
+    /// Pediu para marcar DISCONT no próximo bloco de áudio após pausa.
+    reiniciar_audio: Arc<AtomicBool>,
 }
 
 fn mandar_quadro_chave(enc: &gst::Element) {
@@ -347,6 +360,25 @@ impl ControleCodificador for Interno {
             }
         }
     }
+
+    fn definir_ativo(&self, ativo: bool) {
+        let era = self.ativo.swap(ativo, Ordering::Relaxed);
+        if ativo != era {
+            log::info!(
+                "codificação: {}",
+                if ativo {
+                    "ativa (há espectadores)"
+                } else {
+                    "em espera (sem espectadores)"
+                }
+            );
+            if ativo {
+                self.reiniciar_dedup.store(true, Ordering::Relaxed);
+                self.reiniciar_audio.store(true, Ordering::Relaxed);
+                self.pedir_quadro_chave();
+            }
+        }
+    }
 }
 
 /// Pipeline rodando. Soltar = parar.
@@ -356,6 +388,8 @@ pub struct Pipeline {
     parar: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
     erro: Arc<Mutex<Option<ErroPipeline>>>,
+    /// A fonte de vídeo (ou a pipeline inteira) chegou ao fim (EOS, ex.: janela fechada).
+    terminou: Arc<AtomicBool>,
     #[cfg(unix)]
     _fd: Option<OwnedFd>,
 }
@@ -368,9 +402,9 @@ fn ramo_opus(nome: &str, kbps: u32) -> String {
     // frame-size=10 ms; FEC dentro da banda + perda esperada de 10 % (o FEC do Opus
     // só age nos modos SILK/híbrido; em CELT puro de alta taxa ele não tem efeito).
     format!(
-        "audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! \
+        "audioconvert name=conv_{nome} ! audioresample ! audio/x-raw,rate=48000,channels=2 ! \
          opusenc name=opus_{nome} bitrate={} frame-size=10 inband-fec=true packet-loss-percentage=10 \
-         audio-type=generic ! appsink name=saida_{nome} sync=false emit-signals=false enable-last-sample=false",
+         audio-type=generic ! appsink name=saida_{nome} sync=false async=false emit-signals=false enable-last-sample=false",
         kbps * 1000
     )
 }
@@ -455,11 +489,11 @@ impl Pipeline {
             let (antes_conv, depois_conv, local) = match &cfg.local {
                 Some(l) if cod.aceita_dmabuf() => (
                     "",
-                    " ! tee name=tee_video ! queue max-size-buffers=2 leaky=downstream",
+                    " ! tee name=tee_video ! queue name=fila_cod max-size-buffers=2 leaky=downstream",
                     ramo_local(cod, l),
                 ),
                 Some(l) => (
-                    " ! tee name=tee_video ! queue max-size-buffers=2 leaky=downstream",
+                    " ! tee name=tee_video ! queue name=fila_cod max-size-buffers=2 leaky=downstream",
                     "",
                     ramo_local(cod, l),
                 ),
@@ -469,7 +503,7 @@ impl Pipeline {
                 "{fonte} ! identity name=filtro_video silent=true ! queue max-size-buffers=2 leaky=downstream{antes_conv} ! {}{depois_conv} ! \
                  {} name=codificador ! h264parse config-interval=-1 ! \
                  video/x-h264,stream-format=byte-stream,alignment=au ! \
-                 appsink name=saida_video sync=false emit-signals=false enable-last-sample=false max-buffers=8 drop=false{local}",
+                 appsink name=saida_video sync=false async=false emit-signals=false enable-last-sample=false max-buffers=8 drop=false{local}",
                 cod.conversao(),
                 cod.fabrica()
             ));
@@ -497,6 +531,8 @@ impl Pipeline {
             ));
         }
 
+        // `async=false` em todo appsink: sem preroll, um ramo que não recebe nada (a vista
+        // própria fechada, um programa em silêncio) não segura os outros em PAUSED.
         let desc = partes.join("  ");
         log::debug!("pipeline: {desc}");
         let pipeline = gst::parse::launch(&desc)?
@@ -518,6 +554,10 @@ impl Pipeline {
 
         let estat = Arc::new(Estatisticas::default());
         let (tx, rx) = flume::bounded::<QuadroCodificado>(1024);
+        let ativo = Arc::new(AtomicBool::new(true));
+        let reiniciar_dedup = Arc::new(AtomicBool::new(false));
+        let reiniciar_audio = Arc::new(AtomicBool::new(false));
+        let terminou = Arc::new(AtomicBool::new(false));
 
         // Vídeo: configura fonte, codificador e o filtro.
         let mut enc = None;
@@ -552,6 +592,9 @@ impl Pipeline {
             ));
             let e = estat.clone();
             let primeiro = AtomicBool::new(true);
+            let ativo_v = ativo.clone();
+            let reiniciar_v = reiniciar_dedup.clone();
+            let local_ligado = cfg.local.as_ref().map(|l| l.ligado.clone());
             pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
                 let Some(buf) = info.buffer() else {
                     return gst::PadProbeReturn::Ok;
@@ -564,6 +607,22 @@ impl Pipeline {
                             .map(|c| c.to_string())
                             .unwrap_or_default()
                     );
+                }
+                // Deixa ao menos o primeiro quadro passar para provar que a captura e o
+                // codificador subiram de verdade; depois disso, sem espectador e sem
+                // prévia local ligada, descarta antes do hash e da conversão.
+                let ja_iniciou = e.quadros_video.load(Ordering::Relaxed) > 0;
+                let cod_ativo = ativo_v.load(Ordering::Relaxed) || !ja_iniciou;
+                let local_ativo = local_ligado
+                    .as_ref()
+                    .is_some_and(|l| l.load(Ordering::Relaxed));
+                if !cod_ativo {
+                    if local_ativo {
+                        // A prévia local está aberta (com seu próprio limite de fps); não
+                        // precisa gastar CPU calculando hash aqui.
+                        return gst::PadProbeReturn::Ok;
+                    }
+                    return gst::PadProbeReturn::Handled;
                 }
                 let pts = buf.pts().map(|t| t.nseconds()).unwrap_or(0);
                 // DMA-BUF não é comparado (ler da GPU custaria mais que codificar).
@@ -581,7 +640,12 @@ impl Pipeline {
                 };
                 let decisao = dedup
                     .lock()
-                    .map(|mut d| d.decidir(pts, hash))
+                    .map(|mut d| {
+                        if reiniciar_v.swap(false, Ordering::Relaxed) {
+                            d.reiniciar();
+                        }
+                        d.decidir(pts, hash)
+                    })
                     .unwrap_or(Decisao::Passa);
                 // Descartar com `Handled` (o gstreamer-rs solta o buffer): com `Drop` o
                 // núcleo do GStreamer tenta soltar de novo um ponteiro já nulo e imprime um
@@ -598,6 +662,39 @@ impl Pipeline {
                     }
                 }
             });
+            // EOS na fonte de vídeo (janela compartilhada fechou, câmera desconectou):
+            // sinaliza na hora, mesmo que o ramo de som continue vivo e que o bus da
+            // pipeline só mande EOS quando todos os sinks acabarem.
+            let terminou_v = terminou.clone();
+            pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+                if info
+                    .event()
+                    .is_some_and(|ev| matches!(ev.view(), gst::EventView::Eos(_)))
+                {
+                    log::info!("pipeline: fonte de vídeo chegou ao fim (EOS)");
+                    terminou_v.store(true, Ordering::Relaxed);
+                }
+                gst::PadProbeReturn::Ok
+            });
+
+            // Quando há prévia local, o ramo do codificador tem uma fila própria depois
+            // do tee: sem espectadores, descarta ali para a prévia seguir rodando sem
+            // gastar conversão nem H.264.
+            if let Some(fila_cod) = pipeline.by_name("fila_cod") {
+                if let Some(pad_cod) = fila_cod.static_pad("sink") {
+                    let ativo_c = ativo.clone();
+                    let e_c = estat.clone();
+                    pad_cod.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                        if ativo_c.load(Ordering::Relaxed)
+                            || e_c.quadros_video.load(Ordering::Relaxed) == 0
+                        {
+                            gst::PadProbeReturn::Ok
+                        } else {
+                            gst::PadProbeReturn::Handled
+                        }
+                    });
+                }
+            }
 
             ligar_appsink(
                 &pipeline,
@@ -606,6 +703,7 @@ impl Pipeline {
                 desvio_ns,
                 tx.clone(),
                 estat.clone(),
+                Some(terminou.clone()),
             )?;
             if let Some(l) = cfg.local {
                 ligar_local(&pipeline, l)?;
@@ -625,7 +723,22 @@ impl Pipeline {
                 desvio_ns,
                 tx.clone(),
                 estat.clone(),
+                None,
             )?;
+            // Sem espectadores, descarta antes do audioconvert/opusenc (vale para
+            // `audiotestsrc` também).
+            if let Some(conv) = pipeline.by_name(&format!("conv_{nome}")) {
+                if let Some(pad) = conv.static_pad("sink") {
+                    let ativo_a = ativo.clone();
+                    pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                        if ativo_a.load(Ordering::Relaxed) {
+                            gst::PadProbeReturn::Ok
+                        } else {
+                            gst::PadProbeReturn::Handled
+                        }
+                    });
+                }
+            }
             if let FonteAudio::Blocos(blocos) = fonte {
                 let src = pipeline
                     .by_name(&format!("fonte_{nome}"))
@@ -636,10 +749,22 @@ impl Pipeline {
                 definir(&src, "leaky-type", "downstream");
                 let p = pipeline.clone();
                 let parar_c = parar.clone();
+                let ativo_a = ativo.clone();
+                let reiniciar_a = reiniciar_audio.clone();
                 montagem.threads.push(
                     std::thread::Builder::new()
                         .name(format!("bifrost-appsrc-{nome}"))
-                        .spawn(move || alimentar_audio(&p, &src, desvio_ns, &blocos, &parar_c))?,
+                        .spawn(move || {
+                            alimentar_audio(
+                                &p,
+                                &src,
+                                desvio_ns,
+                                &blocos,
+                                &parar_c,
+                                &ativo_a,
+                                &reiniciar_a,
+                            )
+                        })?,
                 );
             }
         }
@@ -649,6 +774,7 @@ impl Pipeline {
         {
             let parar_c = parar.clone();
             let erro_c = erro.clone();
+            let terminou_b = terminou.clone();
             montagem.threads.push(
                 std::thread::Builder::new()
                     .name("bifrost-gst-bus".into())
@@ -686,7 +812,10 @@ impl Pipeline {
                                 gst::MessageView::Warning(w) => {
                                     log::warn!("pipeline: {}", w.error())
                                 }
-                                gst::MessageView::Eos(_) => log::info!("pipeline: fim do fluxo"),
+                                gst::MessageView::Eos(_) => {
+                                    log::info!("pipeline: fim do fluxo");
+                                    terminou_b.store(true, Ordering::Relaxed);
+                                }
                                 _ => {}
                             }
                         }
@@ -720,6 +849,9 @@ impl Pipeline {
             pipeline,
             codificador: enc,
             limite_chave: Arc::new(Mutex::new(LimiteChave::default())),
+            ativo,
+            reiniciar_dedup,
+            reiniciar_audio,
         });
         Ok((
             Self {
@@ -728,6 +860,7 @@ impl Pipeline {
                 parar,
                 threads,
                 erro,
+                terminou,
                 #[cfg(unix)]
                 _fd: fd_guardado,
             },
@@ -735,7 +868,7 @@ impl Pipeline {
         ))
     }
 
-    /// Controle (quadro-chave, bitrate) para o envio.
+    /// Controle (quadro-chave, bitrate, pausa sem espectadores) para o envio.
     pub fn controle(&self) -> Arc<dyn ControleCodificador> {
         self.interno.clone()
     }
@@ -756,12 +889,23 @@ impl Pipeline {
             .and_then(|e| e.as_ref().map(|e| e.texto.clone()))
     }
 
+    /// A fonte chegou ao fim (EOS — por exemplo, a janela compartilhada foi fechada ou a
+    /// câmera desconectou).
+    pub fn terminou(&self) -> bool {
+        self.terminou.load(Ordering::Relaxed)
+    }
+
     pub fn pedir_quadro_chave(&self) {
         self.interno.pedir_quadro_chave();
     }
 
     pub fn definir_bitrate(&self, kbps: u32) {
         self.interno.definir_bitrate(kbps);
+    }
+
+    /// Liga ou pausa a codificação (útil em testes ou quando não há espectadores).
+    pub fn definir_ativo(&self, ativo: bool) {
+        self.interno.definir_ativo(ativo);
     }
 }
 
@@ -872,6 +1016,9 @@ fn configurar_pipewiresrc(
     definir(src, "always-copy", "false");
     // Reenvia o último quadro se o compositor ficar quieto (o "nada mudou").
     definir(src, "keepalive-time", &manter_vivo_ms.to_string());
+    // Quando a janela compartilhada fecha ou o compositor encerra o stream, envia EOS
+    // em vez de ficar congelado no último quadro para sempre (padrão é `none`).
+    definir(src, "on-disconnect", "eos");
     Ok(())
 }
 
@@ -891,7 +1038,7 @@ fn ramo_local(cod: Codificador, l: &RamoLocal) -> String {
         "  tee_video. ! queue name=fila_local max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
          {reduzir} ! \
          video/x-raw,width={largura},pixel-aspect-ratio=1/1 ! videoconvert ! video/x-raw,format=RGBA ! \
-         appsink name=saida_local sync=false max-buffers=1 drop=true emit-signals=false enable-last-sample=false"
+         appsink name=saida_local sync=false async=false max-buffers=1 drop=true emit-signals=false enable-last-sample=false"
     )
 }
 
@@ -1021,66 +1168,69 @@ fn ligar_appsink(
     desvio_ns: i64,
     tx: flume::Sender<QuadroCodificado>,
     estat: Arc<Estatisticas>,
+    fim: Option<Arc<AtomicBool>>,
 ) -> Result<(), Erro> {
     let sink = pipeline
         .by_name(nome)
         .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
         .ok_or_else(|| Erro::Gst(format!("sem {nome}")))?;
     let p = pipeline.downgrade();
-    sink.set_callbacks(
-        gst_app::AppSinkCallbacks::builder()
-            .new_sample(move |s| {
-                let amostra = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                let Some(buf) = amostra.buffer() else {
-                    return Ok(gst::FlowSuccess::Ok);
-                };
-                let Ok(mapa) = buf.map_readable() else {
-                    return Ok(gst::FlowSuccess::Ok);
-                };
-                let base = p
-                    .upgrade()
-                    .and_then(|p| p.base_time())
-                    .map(|t| t.nseconds())
-                    .unwrap_or(0);
-                // PTS → tempo de execução pelo segmento (os codificadores deslocam o PTS em
-                // 1000 h para não ter DTS negativo; o segmento desfaz isso).
-                let rodando = amostra
-                    .segment()
-                    .and_then(|s| s.downcast_ref::<gst::ClockTime>())
-                    .zip(buf.pts())
-                    .and_then(|(s, pts)| s.to_running_time(pts))
-                    .or(buf.pts())
-                    .map(|t| t.nseconds())
-                    .unwrap_or(0);
-                let pts_ns = (base + rodando).saturating_add_signed(-desvio_ns);
-                let chave = !buf.flags().contains(gst::BufferFlags::DELTA_UNIT);
-                match tipo {
-                    TipoMidia::Video => {
-                        estat.quadros_video.fetch_add(1, Ordering::Relaxed);
-                        estat
-                            .bytes_video
-                            .fetch_add(mapa.len() as u64, Ordering::Relaxed);
-                        if chave {
-                            estat.quadros_chave.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                    _ => {
-                        estat.pacotes_audio.fetch_add(1, Ordering::Relaxed);
-                    }
+    let mut builder = gst_app::AppSinkCallbacks::builder().new_sample(move |s| {
+        let amostra = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+        let Some(buf) = amostra.buffer() else {
+            return Ok(gst::FlowSuccess::Ok);
+        };
+        let Ok(mapa) = buf.map_readable() else {
+            return Ok(gst::FlowSuccess::Ok);
+        };
+        let base = p
+            .upgrade()
+            .and_then(|p| p.base_time())
+            .map(|t| t.nseconds())
+            .unwrap_or(0);
+        // PTS → tempo de execução pelo segmento (os codificadores deslocam o PTS em
+        // 1000 h para não ter DTS negativo; o segmento desfaz isso).
+        let rodando = amostra
+            .segment()
+            .and_then(|s| s.downcast_ref::<gst::ClockTime>())
+            .zip(buf.pts())
+            .and_then(|(s, pts)| s.to_running_time(pts))
+            .or(buf.pts())
+            .map(|t| t.nseconds())
+            .unwrap_or(0);
+        let pts_ns = (base + rodando).saturating_add_signed(-desvio_ns);
+        let chave = !buf.flags().contains(gst::BufferFlags::DELTA_UNIT);
+        match tipo {
+            TipoMidia::Video => {
+                estat.quadros_video.fetch_add(1, Ordering::Relaxed);
+                estat
+                    .bytes_video
+                    .fetch_add(mapa.len() as u64, Ordering::Relaxed);
+                if chave {
+                    estat.quadros_chave.fetch_add(1, Ordering::Relaxed);
                 }
-                let q = QuadroCodificado {
-                    tipo,
-                    dados: Arc::from(mapa.as_slice()),
-                    pts_ns,
-                    duracao_ns: buf.duration().map(|d| d.nseconds()),
-                    chave,
-                };
-                // Ninguém consumindo (fila cheia): descarta em vez de travar a pipeline.
-                let _ = tx.try_send(q);
-                Ok(gst::FlowSuccess::Ok)
-            })
-            .build(),
-    );
+            }
+            _ => {
+                estat.pacotes_audio.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let q = QuadroCodificado {
+            tipo,
+            dados: Arc::from(mapa.as_slice()),
+            pts_ns,
+            duracao_ns: buf.duration().map(|d| d.nseconds()),
+            chave,
+        };
+        // Ninguém consumindo (fila cheia): descarta em vez de travar a pipeline.
+        let _ = tx.try_send(q);
+        Ok(gst::FlowSuccess::Ok)
+    });
+    if let Some(fim) = fim {
+        builder = builder.eos(move |_| {
+            fim.store(true, Ordering::Relaxed);
+        });
+    }
+    sink.set_callbacks(builder.build());
     Ok(())
 }
 
@@ -1092,6 +1242,8 @@ fn alimentar_audio(
     desvio_ns: i64,
     blocos: &flume::Receiver<BlocoAudio>,
     parar: &AtomicBool,
+    ativo: &AtomicBool,
+    reiniciar: &AtomicBool,
 ) {
     while !parar.load(Ordering::Relaxed) {
         let bloco = match blocos.recv_timeout(std::time::Duration::from_millis(100)) {
@@ -1099,6 +1251,14 @@ fn alimentar_audio(
             Err(flume::RecvTimeoutError::Timeout) => continue,
             Err(flume::RecvTimeoutError::Disconnected) => break,
         };
+        // Sem espectadores conectados: descarta sem alocar nem codificar Opus.
+        if !ativo.load(Ordering::Relaxed) {
+            continue;
+        }
+        // Antes de tocar, o `base_time` ainda é 0, e o carimbo sairia horas à frente.
+        if p.current_state() != gst::State::Playing {
+            continue;
+        }
         let Some(base) = p.base_time().map(|t| t.nseconds()) else {
             continue;
         };
@@ -1121,7 +1281,7 @@ fn alimentar_audio(
             b.set_duration(gst::ClockTime::from_nseconds(
                 bifrost_audio::DURACAO_BLOCO_NS,
             ));
-            if bloco.descontinuidade {
+            if bloco.descontinuidade || reiniciar.swap(false, Ordering::Relaxed) {
                 b.set_flags(gst::BufferFlags::DISCONT);
             }
         }
@@ -1252,6 +1412,9 @@ mod testes {
         );
         assert!(!src.property::<bool>("always-copy"));
         assert_eq!(src.property::<i32>("keepalive-time"), 1000);
+        if src.find_property("on-disconnect").is_some() {
+            assert_eq!(src.property_value("on-disconnect").serialize().unwrap(), "eos");
+        }
     }
 
     #[test]
@@ -1376,6 +1539,82 @@ mod testes {
         p.set_state(gst::State::Null).unwrap();
     }
 
+    /// Com a vista própria fechada desde o começo (o normal), a transmissão sai do mesmo
+    /// jeito: o `appsink` local, sem receber nada, não pode segurar a pipeline inteira.
+    /// Som capturado antes de a pipeline tocar já saiu com carimbo de horas à frente, e
+    /// todo o som seguinte ficava parado no tempo do receptor (que travava o vídeo).
+    #[test]
+    fn som_antes_da_pipeline_nao_estraga_o_relogio() {
+        if crate::iniciar_gst().is_err() || !fabrica_existe("opusenc") {
+            eprintln!("sem GStreamer/opusenc aqui; pulando");
+            return;
+        }
+        let (tx, blocos) = flume::unbounded();
+        let bloco = || BlocoAudio {
+            faixa: bifrost_audio::Faixa::Sistema,
+            amostras: vec![0.1; bifrost_audio::QUADROS_POR_BLOCO * 2],
+            ts_ns: crate::agora_ns(),
+            descontinuidade: false,
+        };
+        for _ in 0..3 {
+            tx.send(bloco()).unwrap();
+        }
+        let (p, rx) = Pipeline::iniciar(ConfigPipeline {
+            audio: Some(FonteAudio::Blocos(blocos)),
+            ..Default::default()
+        })
+        .expect("a pipeline só de som sobe");
+        for _ in 0..40 {
+            tx.send(bloco()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let agora = crate::agora_ns();
+        let pts: Vec<u64> = rx.try_iter().map(|q| q.pts_ns).collect();
+        drop(p);
+        assert!(pts.len() > 10, "saíram só {} pacotes", pts.len());
+        assert!(
+            pts.iter().all(|t| t.abs_diff(agora) < 1_000_000_000),
+            "carimbo fora do presente: {:?} em {agora}",
+            pts.first()
+        );
+    }
+
+    #[test]
+    fn ramo_local_desligado_nao_segura_a_transmissao() {
+        if crate::iniciar_gst().is_err() || !fabrica_existe("x264enc") {
+            eprintln!("sem GStreamer/x264enc aqui; pulando");
+            return;
+        }
+        let (p, rx) = Pipeline::iniciar(ConfigPipeline {
+            video: Some(FonteVideo::Teste {
+                largura: 320,
+                altura: 180,
+                fps: 30,
+                padrao: "ball".into(),
+            }),
+            audio: Some(FonteAudio::Teste { frequencia: 440.0 }),
+            codificador: Some(Codificador::X264),
+            local: Some(RamoLocal {
+                largura: 320,
+                fps: 15,
+                ligado: Arc::new(AtomicBool::new(false)),
+                entregar: Arc::new(|_| {}),
+            }),
+            ..Default::default()
+        })
+        .expect("pipeline");
+        let fim = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let (mut video, mut som) = (false, false);
+        while !(video && som) {
+            match rx.recv_deadline(fim) {
+                Ok(q) if q.tipo == TipoMidia::Video => video = true,
+                Ok(_) => som = true,
+                Err(_) => panic!("nada saiu em 5 s: vídeo {video}, som {som}"),
+            }
+        }
+        drop(p);
+    }
+
     /// O ramo local entrega RGBA pequeno na proporção da fonte, para quando é desligado,
     /// e o codificador segue enviando o tempo todo.
     #[test]
@@ -1436,5 +1675,153 @@ mod testes {
         assert!(p.erro().is_none(), "erro: {:?}", p.erro());
         drop(p);
         drop(rx);
+    }
+
+    /// Sem espectadores (`definir_ativo(false)`), vídeo e som param de codificar enquanto
+    /// a prévia local continua funcionando; ao religar, sai quadro-chave e o som volta no
+    /// relógio do presente.
+    #[test]
+    fn pausa_sem_espectadores_e_retoma_com_chave_e_audio() {
+        if crate::iniciar_gst().is_err()
+            || !fabrica_existe("x264enc")
+            || !fabrica_existe("opusenc")
+        {
+            eprintln!("sem GStreamer/x264enc/opusenc aqui; pulando");
+            return;
+        }
+        let ligado = Arc::new(AtomicBool::new(true));
+        let (tx_l, rx_l) = flume::unbounded::<QuadroLocal>();
+        let (tx_a, rx_a) = flume::unbounded::<BlocoAudio>();
+        let bloco = || BlocoAudio {
+            faixa: bifrost_audio::Faixa::Sistema,
+            amostras: vec![0.1; bifrost_audio::QUADROS_POR_BLOCO * 2],
+            ts_ns: crate::agora_ns(),
+            descontinuidade: false,
+        };
+        let (p, rx) = Pipeline::iniciar(ConfigPipeline {
+            video: Some(FonteVideo::Teste {
+                largura: 320,
+                altura: 180,
+                fps: 30,
+                padrao: "ball".into(),
+            }),
+            audio: Some(FonteAudio::Blocos(rx_a)),
+            codificador: Some(Codificador::X264),
+            bitrate_kbps: 1000,
+            local: Some(RamoLocal {
+                largura: 160,
+                fps: 15,
+                ligado: ligado.clone(),
+                entregar: Arc::new(move |q| {
+                    let _ = tx_l.send(q);
+                }),
+            }),
+            ..Default::default()
+        })
+        .expect("pipeline");
+
+        // Espera o primeiro quadro e áudio inicial.
+        let fim = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while p.estatisticas.quadros_video.load(Ordering::Relaxed) == 0
+            || p.estatisticas.pacotes_audio.load(Ordering::Relaxed) == 0
+        {
+            let _ = tx_a.send(bloco());
+            assert!(std::time::Instant::now() < fim, "não saiu mídia inicial");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        // Pausa a codificação (0 espectadores), mantendo a prévia local ligada.
+        p.definir_ativo(false);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        rx.drain().count();
+        rx_l.drain().count();
+        let v_antes = p.estatisticas.quadros_video.load(Ordering::Relaxed);
+        let a_antes = p.estatisticas.pacotes_audio.load(Ordering::Relaxed);
+        for _ in 0..50 {
+            let _ = tx_a.send(bloco());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            p.estatisticas.quadros_video.load(Ordering::Relaxed),
+            v_antes,
+            "vídeo não deveria codificar sem espectadores"
+        );
+        assert_eq!(
+            p.estatisticas.pacotes_audio.load(Ordering::Relaxed),
+            a_antes,
+            "áudio não deveria codificar sem espectadores"
+        );
+        assert!(
+            rx_l.drain().count() >= 3,
+            "a prévia local deveria continuar rodando enquanto a codificação está em espera"
+        );
+
+        // Religa (primeiro espectador conectando): volta vídeo com IDR e áudio no tempo certo.
+        p.definir_ativo(true);
+        for _ in 0..60 {
+            let _ = tx_a.send(bloco());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let retomados: Vec<_> = rx.drain().collect();
+        let agora = crate::agora_ns();
+        let videos: Vec<_> = retomados
+            .iter()
+            .filter(|q| q.tipo == TipoMidia::Video)
+            .collect();
+        let audios: Vec<_> = retomados
+            .iter()
+            .filter(|q| q.tipo == TipoMidia::Audio)
+            .collect();
+        assert!(
+            videos.iter().any(|q| q.chave && crate::h264::eh_chave_completa(&q.dados)),
+            "ao retomar deveria sair quadro-chave completo (saíram {} quadros)",
+            videos.len()
+        );
+        assert!(
+            audios.len() >= 10,
+            "áudio não retomou direito ({} pacotes)",
+            audios.len()
+        );
+        assert!(
+            audios.iter().all(|a| a.pts_ns.abs_diff(agora) < 2_000_000_000),
+            "áudio retomado com carimbo fora do presente"
+        );
+        drop(p);
+    }
+
+    /// Quando a janela compartilhada fecha (EOS no vídeo), `terminou()` vira `true` mesmo
+    /// com o áudio do sistema ainda produzindo blocos.
+    #[test]
+    fn fim_do_video_sinaliza_mesmo_com_audio_vivo() {
+        if crate::iniciar_gst().is_err()
+            || !fabrica_existe("x264enc")
+            || !fabrica_existe("opusenc")
+        {
+            eprintln!("sem GStreamer/x264enc/opusenc aqui; pulando");
+            return;
+        }
+        let (p, _rx) = Pipeline::iniciar(ConfigPipeline {
+            video: Some(FonteVideo::Teste {
+                largura: 320,
+                altura: 180,
+                fps: 30,
+                padrao: "ball".into(),
+            }),
+            audio: Some(FonteAudio::Teste { frequencia: 440.0 }),
+            codificador: Some(Codificador::X264),
+            ..Default::default()
+        })
+        .expect("pipeline");
+        assert!(!p.terminou());
+        let filtro = p.interno.pipeline.by_name("filtro_video").unwrap();
+        let pad = filtro.static_pad("sink").unwrap();
+        assert!(pad.send_event(gst::event::Eos::new()));
+        let fim = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !p.terminou() {
+            assert!(std::time::Instant::now() < fim, "terminou() não virou true após EOS");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(p.erro().is_none(), "EOS não é erro: {:?}", p.erro());
+        drop(p);
     }
 }

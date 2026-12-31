@@ -194,6 +194,16 @@ pub fn bola(cor: Color) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
+/// O nome de quem aparece, sempre à vista num canto do tile.
+pub fn nome_tile(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Color::from_rgba(0.03, 0.04, 0.08, 0.66).into()),
+        text_color: Some(GEADA),
+        border: border::rounded(6.0),
+        ..Default::default()
+    }
+}
+
 /// A barra de cada tile (por cima da imagem, embaixo).
 pub fn barra_tile(_: &Theme) -> container::Style {
     container::Style {

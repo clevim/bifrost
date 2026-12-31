@@ -213,6 +213,7 @@ impl Transmissor {
             conectados: conectados.clone(),
             relogio: Relogio::default(),
             ultimo_bitrate: None,
+            ativo: true,
         };
         let p = parar.clone();
         let thread = std::thread::Builder::new()
@@ -436,6 +437,8 @@ struct Laco {
     relogio: Relogio,
     stun: EstadoStun,
     ultimo_bitrate: Option<u32>,
+    /// Estado repassado ao codificador (`true` enquanto houver algum par ou repasse).
+    ativo: bool,
 }
 
 impl Laco {
@@ -450,6 +453,16 @@ impl Laco {
         );
     }
 
+    /// Liga o codificador assim que alguém começa a conectar (ou o repasse entra), e
+    /// pausa quando o último sai: sem espectadores, a pipeline não gasta CPU nem GPU.
+    fn atualizar_ativo(&mut self) {
+        let quer = !self.espectadores.is_empty();
+        if quer != self.ativo {
+            self.ativo = quer;
+            self.controle.definir_ativo(quer);
+        }
+    }
+
     fn avisar(&self, e: EventoTransmissor) {
         if let Err(flume::TrySendError::Full(e)) = self.eventos.try_send(e) {
             log::debug!("transmissor: fila de eventos cheia; perdido {e:?}");
@@ -458,11 +471,13 @@ impl Laco {
 
     fn rodar(mut self, parar: &AtomicBool) -> Result<(), Erro> {
         let mut buf = vec![0u8; 2000];
+        let mut ultimo_timeout: Option<Duration> = None;
         while !parar.load(Ordering::Relaxed) {
             // 1. Pedidos da sinalização.
             while let Ok(p) = self.pedidos.try_recv() {
                 self.pedido(p);
             }
+            self.atualizar_ativo();
 
             // 2. Mídia pronta (sem espectador, só esvazia o canal).
             let agora = Instant::now();
@@ -505,6 +520,7 @@ impl Laco {
             // A contagem antes dos avisos: quem recebe `Conectado`/`Desconectado` e
             // consulta `espectadores()` já vê o número novo.
             self.contar();
+            self.atualizar_ativo();
             for a in avisos {
                 self.avisar(a);
             }
@@ -526,11 +542,20 @@ impl Laco {
                 proximo = proximo.min(self.stun.prox);
             }
 
-            // 6. Rede: espera no máximo 2 ms (para a mídia nova não esperar).
+            // 6. Rede: com espectadores, espera no máximo 2 ms (para a mídia nova não
+            // esperar); sem ninguém, dorme até 25 ms em vez de acordar 500 vezes/s.
+            let limite = if self.espectadores.is_empty() {
+                Duration::from_millis(25)
+            } else {
+                Duration::from_millis(2)
+            };
             let espera = proximo
                 .saturating_duration_since(Instant::now())
-                .clamp(Duration::from_micros(500), Duration::from_millis(2));
-            self.socket.set_read_timeout(Some(espera))?;
+                .clamp(Duration::from_micros(500), limite);
+            if ultimo_timeout != Some(espera) {
+                self.socket.set_read_timeout(Some(espera))?;
+                ultimo_timeout = Some(espera);
+            }
             buf.resize(2000, 0);
             match self.socket.recv_from(&mut buf) {
                 Ok((n, origem)) => self.recebido(&buf[..n], origem),

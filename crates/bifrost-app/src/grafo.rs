@@ -3,8 +3,8 @@
 //! - Cada pessoa é um nó flutuante com anel de partículas reativas ao mouse;
 //! - Clicar no **seu** nó abre um **menu radial** animado em volta dele (compartilhar tela,
 //!   abrir câmera, som, ajustes e convidar), com interação direta com as partículas do anel;
-//! - Cada tela ou câmera ativa gera um **nó satélite** ligado ao nó da pessoa (como um grafo),
-//!   com partículas fluindo sutilmente pelo elo;
+//! - Cada tela ou câmera ativa gera um **nó satélite** ligado ao nó da pessoa (como um grafo)
+//!   por partículas que fluem devagar de um ao outro, sem linha;
 //! - Quando você assiste a outra transmissão (ou alguém assiste à sua), os nós se ligam
 //!   sutilmente através de uma **ponte de partículas** que escorre em arco entre o satélite
 //!   e o espectador.
@@ -74,6 +74,8 @@ pub struct Grafo {
     pub reduzir: bool,
     /// Janela oculta/minimizada: nada anda e nenhum quadro é pedido.
     pub pausado: bool,
+    /// Limite de quadros por segundo do grafo (no ar, metade para poupar GPU/CPU).
+    pub fps: f32,
 }
 
 const RAIO_NO: f32 = 23.0;
@@ -1569,8 +1571,18 @@ impl<M: From<Acao>> canvas::Program<M> for Grafo {
                     dt,
                 );
                 estado.foco = mouse.and_then(|p| self.foco_em(estado, tamanho, p));
-                (!self.reduzir && !self.pausado && !self.nos.is_empty())
-                    .then(canvas::Action::request_redraw)
+                if self.reduzir || self.pausado || self.nos.is_empty() {
+                    return None;
+                }
+                // Arrastando, no ritmo do monitor (o nó gruda no cursor); senão, no limite
+                // pedido (60 fps parado, 30 fps no ar para deixar a GPU ao codificador).
+                Some(if estado.arrasto.is_some() {
+                    canvas::Action::request_redraw()
+                } else {
+                    canvas::Action::request_redraw_at(
+                        *agora + crate::particulas::ate_o_proximo(self.fps),
+                    )
+                })
             }
             _ => None,
         }
@@ -1738,25 +1750,16 @@ impl<M: From<Acao>> canvas::Program<M> for Grafo {
                 let ini = centro_no + u * raio_elo;
                 let fim = c - u * (RAIO_SAT + 2.0);
                 if ini.distance(fim) > 4.0 {
-                    f.stroke(
-                        &Path::line(ini, fim),
-                        Stroke::default()
-                            .with_color(tema::alfa(no.cor, 0.28 * brota * chega))
-                            .with_width(1.15),
+                    corrente(
+                        &mut f,
+                        [ini, ini + (fim - ini) * 0.5, fim],
+                        [no.cor, no.cor],
+                        (3.0, 0.22),
+                        brota * chega,
+                        t,
+                        u64::from(no.id) ^ (j as u64 * 131),
+                        self.reduzir,
                     );
-                    if !self.reduzir && brota > 0.2 {
-                        let mut gr = canvas::path::Builder::new();
-                        for k in 0..3 {
-                            let p = ((t * 0.45 + k as f32 / 3.0 + j as f32 * 0.27) % 1.0)
-                                .clamp(0.0, 1.0);
-                            let pt = Point::new(
-                                ini.x + (fim.x - ini.x) * p,
-                                ini.y + (fim.y - ini.y) * p,
-                            );
-                            gr.circle(pt, 1.45 * (1.0 - (p - 0.5).abs()));
-                        }
-                        f.fill(&gr.build(), tema::alfa(no.cor, 0.72 * brota * chega));
-                    }
                 }
             }
 
@@ -2128,12 +2131,12 @@ fn ponte_particulas(
     }
     let meio = Point::new((origem.x + destino.x) / 2.0, (origem.y + destino.y) / 2.0);
     let fora = meio - centro_palco;
-    let nf = (fora.x * fora.x + fora.y * fora.y).sqrt();
-    let dir = if nf < 40.0 {
-        Vector::new(0.0, 1.0)
-    } else {
-        Vector::new(fora.x / nf, fora.y / nf)
-    };
+    // Arqueia por cima da mensagem central; só vai por baixo com os dois bem abaixo dela.
+    // A passagem de um lado ao outro é contínua: os nós passeiam, e o arco não pode saltar.
+    let dir = Vector::new(
+        (fora.x / centro_palco.x.max(1.0)).clamp(-1.0, 1.0) * 0.35,
+        ((fora.y - 70.0) / 25.0).clamp(-1.0, 1.0),
+    );
     let dist = origem.distance(destino);
     let ctrl = meio + dir * (dist * 0.28 + 75.0);
     let unit = |de: Point, para: Point| {
@@ -2144,49 +2147,68 @@ fn ponte_particulas(
     let ini = origem + unit(origem, ctrl) * (RAIO_SAT + 4.0);
     let fim = destino + unit(destino, ctrl) * (ANEL + 5.0);
 
-    // Guia ultra-sutil por baixo das partículas
-    f.stroke(
-        &Path::new(|b| {
-            b.move_to(ini);
-            b.quadratic_curve_to(ctrl, fim);
-        }),
-        Stroke::default()
-            .with_color(tema::alfa(cor_origem, 0.12 * forca))
-            .with_width(1.0),
+    corrente(
+        f,
+        [ini, ctrl, fim],
+        [cor_origem, cor_destino],
+        (8.0, 0.07),
+        forca,
+        t,
+        semente,
+        reduzir,
     );
+}
 
-    // 18 partículas luminosas escorrendo suavemente da transmissão até o espectador
-    const N: usize = 18;
+/// Partículas escorrendo devagar por uma curva: é a própria ligação, sem linha por baixo.
+/// A quantidade segue o comprimento; a posição de cada uma, não: os nós flutuam o tempo
+/// todo, e o fluxo pularia. `ritmo` = voltas por segundo. Com "reduzir movimento", ficam paradas.
+#[allow(clippy::too_many_arguments)]
+fn corrente(
+    f: &mut Frame,
+    [ini, ctrl, fim]: [Point; 3],
+    [cor_origem, cor_destino]: [Color; 2],
+    (espalho_max, ritmo): (f32, f32),
+    forca: f32,
+    t: f32,
+    semente: u64,
+    reduzir: bool,
+) {
+    // entre a corda e o contorno de controle: perto o bastante do comprimento da curva
+    let comprimento =
+        ((ini.distance(ctrl) + ctrl.distance(fim) + ini.distance(fim)) * 0.5).max(1.0);
+    let n = (comprimento / 8.0).clamp(6.0, 72.0);
     let mut rng = Sorteio(0x9A77_1C1E ^ semente.wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let mut halos = canvas::path::Builder::new();
     let mut nucleos_origem = canvas::path::Builder::new();
     let mut nucleos_meio = canvas::path::Builder::new();
     let mut nucleos_destino = canvas::path::Builder::new();
 
-    for i in 0..N {
-        let fase = rng.real();
-        let vel = rng.entre(0.14, 0.24);
-        let espalho = rng.entre(-8.0, 8.0);
+    for i in 0..n.ceil() as usize {
+        // proporção áurea: bem espalhadas com qualquer quantidade
+        let fase = (i as f32 * 0.618_034) % 1.0;
+        let espalho = rng.entre(-espalho_max, espalho_max);
         let freq = rng.entre(1.2, 2.6);
-        let tam = rng.entre(0.95, 2.05);
+        // a última cresce aos poucos quando a curva se estica
+        let tam = rng.entre(0.9, 1.9) * (n - i as f32).min(1.0);
         let u = if reduzir {
-            (i as f32 + 0.5) / N as f32
+            fase
         } else {
-            (fase + t * vel) % 1.0
+            // todas no mesmo passo: com velocidades diferentes, elas se amontoavam
+            (fase + t * ritmo) % 1.0
         };
         let p = bezier2(ini, ctrl, fim, u);
         let tang = bezier2_tangente(ini, ctrl, fim, u);
         let perp = Vector::new(-tang.y, tang.x);
         // Deriva lateral suave (como poeira estelar seguindo a linha de campo)
-        let envoltorio = (u * PI).sin();
         let onda = if reduzir {
             0.0
         } else {
             (t * freq + fase * TAU).sin()
         };
-        let desloc = espalho * envoltorio * (0.55 + 0.45 * onda);
+        let desloc = espalho * (u * PI).sin() * (0.55 + 0.45 * onda);
         let pt = p + perp * desloc;
-        let r = tam * (0.55 + 0.65 * envoltorio);
+        // nasce e some aos poucos nas pontas
+        let r = tam * ((u.min(1.0 - u)) * comprimento / 14.0).clamp(0.1, 1.0);
         halos.circle(pt, r * 2.8);
         if u < 0.33 {
             nucleos_origem.circle(pt, r);
@@ -2672,6 +2694,7 @@ mod testes {
             radial: radial_padrao(),
             reduzir,
             pausado: false,
+            fps: 60.0,
         }
     }
 

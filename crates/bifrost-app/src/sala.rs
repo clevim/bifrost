@@ -72,6 +72,8 @@ pub struct JanelaSolta {
     pub fixa: bool,
     /// Em tela cheia nessa janela.
     pub cheia: bool,
+    /// Janela minimizada (para pausar redesenho e prévia local).
+    pub minimizada: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -262,15 +264,19 @@ impl Sala {
 
     /// Há algum tile visível dentro da janela principal (não destacado)?
     pub fn tem_tiles_no_palco(&self) -> bool {
-        let remoto = self
-            .tiles
-            .iter()
-            .any(|t| !self.esta_solto(AlvoTile::Remoto(t.emissor)));
-        let propria_tela = self.motor.vista_propria(Fonte::Tela).is_some()
-            && !self.esta_solto(AlvoTile::Propria(Fonte::Tela));
-        let propria_cam = self.motor.vista_propria(Fonte::Camera).is_some()
-            && !self.esta_solto(AlvoTile::Propria(Fonte::Camera));
-        remoto || propria_tela || propria_cam
+        self.tiles_no_palco() > 0
+    }
+
+    pub fn tiles_no_palco(&self) -> usize {
+        let remotos = self.tiles.iter().map(|t| AlvoTile::Remoto(t.emissor));
+        let proprios = [Fonte::Tela, Fonte::Camera]
+            .into_iter()
+            .filter(|f| self.motor.vista_propria(*f).is_some())
+            .map(AlvoTile::Propria);
+        remotos
+            .chain(proprios)
+            .filter(|a| !self.esta_solto(*a))
+            .count()
     }
 
     /// De quem é cada transmissão: a pessoa (conexão de espectador) com o mesmo nome do

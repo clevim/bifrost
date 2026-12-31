@@ -152,13 +152,19 @@
     sala.textContent = "";
     const gente = [];
     if (est.eu !== null) gente.push([est.eu, { nome: est.nome, papel: "espectador" }]);
-    for (const [id, p] of [...est.pessoas.entries()].sort((a, b) => a[0] - b[0])) gente.push([id, p]);
+    // Quem transmite pelo app tem duas conexões com o mesmo nome (assiste e emite): é uma
+    // pessoa só, a mesma regra de `Sala::dono` no app.
+    const nomes = (papel) => new Set([...est.pessoas.values()].filter((p) => p.papel === papel).map((p) => p.nome));
+    const assistem = nomes("espectador"), emitem = nomes("emissor");
+    for (const [id, p] of [...est.pessoas.entries()].sort((a, b) => a[0] - b[0])) {
+      if (p.papel !== "emissor" || !assistem.has(p.nome)) gente.push([id, p]);
+    }
     $("cont-sala").textContent = String(gente.length);
     for (const [id, p] of gente) {
       const li = el("li");
       li.append(bola(id, p.nome), el("span", "nome", p.nome));
       if (id === est.eu) li.append(el("span", "voce", "você"));
-      else if (p.papel === "emissor") li.append(el("span", "papel", "transmitindo"));
+      else if (emitem.has(p.nome)) li.append(el("span", "papel", "transmitindo"));
       sala.append(li);
     }
     desenharVazio();

@@ -14,6 +14,7 @@
     forcaMouse: 0.9,      // empurrão do mouse
     velocidade: 0.25,     // deriva base
     atrito: 0.965,
+    fps: 60,              // teto: em monitor de 144 Hz o resto só gastava CPU
     fpsAssistindo: 30,    // com o vídeo tocando, o fundo anda mais devagar (poupa CPU)
   };
 
@@ -95,6 +96,9 @@
     const dl = AJUSTES.distanciaLigacao, dl2 = dl * dl;
     const n = particulas.length;
     ctx.lineWidth = 1;
+    // Uma linha por vez custava centenas de `stroke` por quadro: junta as de mesma cor e
+    // mesma força (em passos de 0,02) e risca cada grupo de uma vez.
+    const grupos = new Map();
     for (let i = 0; i < n; i++) {
       const a = particulas[i];
       for (let j = i + 1; j < n; j++) {
@@ -109,13 +113,19 @@
           const dm = Math.sqrt(mx * mx + my * my);
           if (dm < AJUSTES.raioMouse) alfa += (1 - dm / AJUSTES.raioMouse) * 0.35;
         }
-        const c = rgb[a.c];
-        ctx.strokeStyle = `rgba(${c[0]},${c[1]},${c[2]},${alfa.toFixed(3)})`;
-        ctx.beginPath();
-        ctx.moveTo(a.x, a.y);
-        ctx.lineTo(b.x, b.y);
-        ctx.stroke();
+        const forca = Math.round(alfa * 50);
+        if (!forca) continue;
+        const chave = a.c * 100 + forca;
+        let linhas = grupos.get(chave);
+        if (!linhas) grupos.set(chave, linhas = new Path2D());
+        linhas.moveTo(a.x, a.y);
+        linhas.lineTo(b.x, b.y);
       }
+    }
+    for (const [chave, linhas] of grupos) {
+      const c = rgb[(chave / 100) | 0];
+      ctx.strokeStyle = `rgba(${c[0]},${c[1]},${c[2]},${(chave % 100) / 50})`;
+      ctx.stroke(linhas);
     }
     for (const p of particulas) {
       const c = rgb[p.c];
@@ -129,7 +139,8 @@
   function quadro(t) {
     pedido = 0;
     if (document.hidden || reduzir.matches) return;
-    const intervalo = assistindo ? 1000 / AJUSTES.fpsAssistindo : 0;
+    // 4 ms de folga: sem ela, um monitor de 60 Hz perderia quadros por arredondamento.
+    const intervalo = 1000 / (assistindo ? AJUSTES.fpsAssistindo : AJUSTES.fps) - 4;
     if (t - ultimoQuadro >= intervalo) {
       // dt em "quadros de 60 Hz", limitado para não pular depois de uma pausa.
       const dt = ultimoQuadro ? Math.min((t - ultimoQuadro) / 16.67, 3) : 1;

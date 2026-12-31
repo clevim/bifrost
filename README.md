@@ -3,7 +3,8 @@
 Transmissão de tela, câmera e áudio do sistema, app nativo em Rust (Linux e Windows),
 P2P sem porta aberta, com repasse leve no homelab e árvore de espectadores.
 
-O Bifrost atual (Node, em `/DATA/heimdal`, frost.clevs.dev.br) continua no ar e intocado.
+O servidor desta versão está em https://frost.clevs.dev.br. O Bifrost antigo (Node, em
+`/DATA/heimdal`) continua rodando no homelab.
 
 ## Organização
 

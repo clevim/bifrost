@@ -18,14 +18,64 @@ use iced::wgpu;
 use iced::widget::shader::{self, Action, Viewport};
 use iced::{Event, Rectangle};
 
+use bifrost_media::CorYuv;
+
 use crate::movimento;
 
-/// Um quadro decodificado (RGBA8, linhas contíguas).
+/// Como estão os pixels de um [`QuadroTela`] (linhas contíguas nos dois).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Formato {
+    /// RGBA8: a vista própria, com a cor inteira (sem 4:2:0).
+    Rgba,
+    /// Plano Y e depois UV em meia resolução: o que o decodificador entrega.
+    Nv12(CorYuv),
+}
+
+/// Um quadro pronto para a GPU.
 #[derive(Debug)]
 pub struct QuadroTela {
     pub largura: u32,
     pub altura: u32,
-    pub rgba: Arc<[u8]>,
+    pub formato: Formato,
+    pub pixels: Arc<[u8]>,
+}
+
+impl QuadroTela {
+    /// Tamanho do plano UV, em amostras (NV12).
+    fn croma(&self) -> (u32, u32) {
+        (self.largura.div_ceil(2), self.altura.div_ceil(2))
+    }
+
+    fn bytes(&self) -> usize {
+        let y = self.largura as usize * self.altura as usize;
+        match self.formato {
+            Formato::Rgba => y * 4,
+            Formato::Nv12(_) => {
+                let (l, a) = self.croma();
+                y + l as usize * a as usize * 2
+            }
+        }
+    }
+}
+
+/// `luma` e `croma` do shader: YUV → RGB conforme a matriz e a faixa do vídeo.
+fn conversao(cor: CorYuv, alvo_srgb: bool) -> ([f32; 4], [f32; 4]) {
+    let (kr, kb) = if cor.bt709 {
+        (0.2126, 0.0722)
+    } else {
+        (0.299, 0.114)
+    };
+    let kg = 1.0 - kr - kb;
+    let (soma, ganho_y, ganho_c) = if cor.completa {
+        (0.0, 1.0, 1.0)
+    } else {
+        (-16.0 / 255.0, 255.0 / 219.0, 255.0 / 224.0)
+    };
+    let (rv, bu) = (2.0 * (1.0 - kr) * ganho_c, 2.0 * (1.0 - kb) * ganho_c);
+    (
+        [soma, ganho_y, 1.0, if alvo_srgb { 1.0 } else { 0.0 }],
+        [rv, -bu * kb / kg, -rv * kr / kg, bu],
+    )
 }
 
 /// Onde o motor deixa o quadro mais novo de uma transmissão.
@@ -96,7 +146,7 @@ impl Painel {
 
     /// Troca o quadro (o anterior é descartado: só o mais novo importa).
     pub fn publicar(&self, q: QuadroTela) {
-        if q.largura == 0 || q.altura == 0 || q.rgba.len() < (q.largura * q.altura * 4) as usize {
+        if q.largura == 0 || q.altura == 0 || q.pixels.len() < q.bytes() {
             return;
         }
         if let Ok(mut s) = self.quadro.lock() {
@@ -142,6 +192,8 @@ pub struct Tela {
     /// A própria câmera aparece espelhada.
     pub espelhar: bool,
     pub reduzir: bool,
+    /// Janela minimizada: para de pedir redesenho e envio de textura à GPU.
+    pub pausado: bool,
 }
 
 #[derive(Debug)]
@@ -174,6 +226,9 @@ impl<M> shader::Program<M> for Tela {
         let Event::Window(iced::window::Event::RedrawRequested(agora)) = evento else {
             return None;
         };
+        if self.pausado {
+            return None;
+        }
         // Durante a entrada (escala, opacidade, desfoque), todo quadro da tela.
         let animando = !self.reduzir
             && (movimento::decorrido(self.criado, *agora) < 0.4
@@ -233,10 +288,17 @@ struct Uniforme {
     /// O pedaço da imagem que cabe na área visível (u0, v0, u1, v1): o viewport do wgpu
     /// não pode sair da janela, então o que sai é cortado aqui, não esticado.
     recorte: [f32; 4],
+    /// Conversão de NV12 (ver [`conversao`]); zeros em RGBA.
+    luma: [f32; 4],
+    croma: [f32; 4],
 }
 
 struct Entrada {
+    /// RGBA ou só o Y; no NV12, o UV vem na segunda.
     textura: wgpu::Texture,
+    textura_uv: wgpu::Texture,
+    /// O formato muda a textura; a matriz de cor, não.
+    nv12: bool,
     grupo: wgpu::BindGroup,
     uniforme: wgpu::Buffer,
     tamanho: (u32, u32),
@@ -337,6 +399,16 @@ impl shader::Pipeline for Pipeline {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -380,8 +452,8 @@ impl shader::Pipeline for Pipeline {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        // O quadro chega em sRGB: com alvo sRGB, a textura sRGB faz a conversão certa;
-        // com alvo linear, passamos os valores direto.
+        // O quadro chega em sRGB: com alvo sRGB, a textura sRGB faz a conversão certa (em
+        // NV12, quem faz é o shader); com alvo linear, passamos os valores direto.
         let formato_textura = if formato.is_srgb() {
             wgpu::TextureFormat::Rgba8UnormSrgb
         } else {
@@ -431,25 +503,41 @@ impl shader::Primitive for Primitivo {
             }
             return;
         };
+        let nv12 = q.formato != Formato::Rgba;
         let precisa_nova = p
             .entradas
             .get(&self.id)
-            .is_none_or(|e| e.tamanho != (q.largura, q.altura));
+            .is_none_or(|e| e.tamanho != (q.largura, q.altura) || e.nv12 != nv12);
         if precisa_nova {
-            let textura = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("bifrost tile"),
-                size: wgpu::Extent3d {
-                    width: q.largura,
-                    height: q.altura,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: p.formato_textura,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
+            let criar = |(width, height), format| {
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("bifrost tile"),
+                    size: wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                })
+            };
+            let tamanho = (q.largura, q.altura);
+            let (textura, textura_uv) = if nv12 {
+                (
+                    criar(tamanho, wgpu::TextureFormat::R8Unorm),
+                    criar(q.croma(), wgpu::TextureFormat::Rg8Unorm),
+                )
+            } else {
+                // o shader não lê o UV em RGBA, mas o lugar dele tem de estar ocupado
+                (
+                    criar(tamanho, p.formato_textura),
+                    criar((1, 1), wgpu::TextureFormat::Rg8Unorm),
+                )
+            };
             let uniforme = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("bifrost tile"),
                 size: std::mem::size_of::<Uniforme>() as u64,
@@ -457,6 +545,7 @@ impl shader::Primitive for Primitivo {
                 mapped_at_creation: false,
             });
             let vista = textura.create_view(&Default::default());
+            let vista_uv = textura_uv.create_view(&Default::default());
             let grupo = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("bifrost tile"),
                 layout: &p.layout,
@@ -473,12 +562,18 @@ impl shader::Primitive for Primitivo {
                         binding: 2,
                         resource: uniforme.as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&vista_uv),
+                    },
                 ],
             });
             p.entradas.insert(
                 self.id,
                 Entrada {
                     textura,
+                    textura_uv,
+                    nv12,
                     grupo,
                     uniforme,
                     tamanho: (q.largura, q.altura),
@@ -497,27 +592,38 @@ impl shader::Primitive for Primitivo {
             e.geracao = self.geracao;
             if let Some(c) = &mut p.contagem {
                 c.envios += 1;
-                c.bytes += u64::from(q.largura * q.altura * 4);
+                c.bytes += q.bytes() as u64;
             }
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &e.textura,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &q.rgba[..(q.largura * q.altura * 4) as usize],
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(q.largura * 4),
-                    rows_per_image: Some(q.altura),
-                },
-                wgpu::Extent3d {
-                    width: q.largura,
-                    height: q.altura,
-                    depth_or_array_layers: 1,
-                },
-            );
+            let subir = |textura, dados: &[u8], (width, height), passo| {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: textura,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    dados,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(passo),
+                        rows_per_image: Some(height),
+                    },
+                    wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            };
+            let tamanho = (q.largura, q.altura);
+            let pixels = &q.pixels[..q.bytes()];
+            if nv12 {
+                let (y, uv) = pixels.split_at(q.largura as usize * q.altura as usize);
+                subir(&e.textura, y, tamanho, q.largura);
+                subir(&e.textura_uv, uv, q.croma(), q.croma().0 * 2);
+            } else {
+                subir(&e.textura, pixels, tamanho, q.largura * 4);
+            }
         }
 
         // "contain": cabe inteiro, centralizado, com a escala da animação de entrada.
@@ -542,7 +648,13 @@ impl shader::Primitive for Primitivo {
         e.destino = [x0, y0, x1 - x0, y1 - y0];
         e.visivel =
             w >= 1.0 && h >= 1.0 && x1 - x0 >= 1.0 && y1 - y0 >= 1.0 && self.opacidade > 0.001;
+        let (luma, croma) = match q.formato {
+            Formato::Rgba => Default::default(),
+            Formato::Nv12(cor) => conversao(cor, p.formato_textura.is_srgb()),
+        };
         let u = Uniforme {
+            luma,
+            croma,
             params: [
                 self.opacidade.clamp(0.0, 1.0),
                 self.desfoque / w.max(1.0),
@@ -583,6 +695,27 @@ impl shader::Primitive for Primitivo {
 mod testes {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn yuv_vira_rgb() {
+        let rgb = |bt709, completa, [y, u, v]: [f32; 3]| {
+            let (l, c) = conversao(CorYuv { bt709, completa }, false);
+            let y = (y / 255.0 + l[0]) * l[1];
+            let (u, v) = ((u - 128.0) / 255.0, (v - 128.0) / 255.0);
+            [y + c[0] * v, y + c[1] * u + c[2] * v, y + c[3] * u].map(|x| (x * 255.0).round())
+        };
+        assert_eq!(rgb(true, false, [235.0, 128.0, 128.0]), [255.0; 3]);
+        assert_eq!(rgb(false, false, [16.0, 128.0, 128.0]), [0.0; 3]);
+        assert_eq!(rgb(true, true, [200.0, 128.0, 128.0]), [200.0; 3]);
+        // vermelho puro nas duas matrizes (valores arredondados para 8 bits)
+        for (bt709, yuv) in [(true, [63.0, 102.0, 240.0]), (false, [81.0, 90.0, 240.0])] {
+            let [r, g, b] = rgb(bt709, false, yuv);
+            assert!(
+                r >= 253.0 && g.abs() <= 2.0 && b.abs() <= 2.0,
+                "{r} {g} {b}"
+            );
+        }
+    }
 
     #[test]
     fn acorda_perto_do_proximo_quadro() {

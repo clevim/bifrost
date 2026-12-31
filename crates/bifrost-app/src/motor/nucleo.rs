@@ -27,7 +27,7 @@ use super::{
     PedidoTransmissao, PeerId, ProgramaSom, Propria, Recursos, SalaNova,
 };
 use crate::config::{Conteudo, Qualidade};
-use crate::video::{Painel, QuadroTela};
+use crate::video::{Formato, Painel, QuadroTela};
 
 pub const RECURSOS: Recursos = Recursos {
     sala: Ok(()),
@@ -125,14 +125,16 @@ pub fn rodar(
     cmd: mpsc::UnboundedReceiver<Comando>,
     tx: flume::Sender<Evento>,
     propria: Arc<Propria>,
+    vu_visivel: Arc<AtomicBool>,
 ) {
-    tokio::spawn(laco(d, cmd, tx, propria));
+    tokio::spawn(laco(d, cmd, tx, propria, vu_visivel));
 }
 
 struct Tile {
     _assistindo: Arc<Assistindo>,
     receptor: Arc<bifrost_media::Receptor>,
     parar: Arc<AtomicBool>,
+    mudo: Arc<AtomicBool>,
 }
 
 impl Drop for Tile {
@@ -233,6 +235,7 @@ fn comecar_transmissao(
     d: &Destino,
     tx: &flume::Sender<Evento>,
     propria: &Arc<Propria>,
+    vu_visivel: &Arc<AtomicBool>,
     vaga: &mut Vaga<PedidoTransmissao, CmdTx>,
 ) {
     let fonte = p.fonte;
@@ -252,6 +255,7 @@ fn comecar_transmissao(
         tx.clone(),
         crx,
         propria.clone(),
+        vu_visivel.clone(),
     ));
     vaga.ligar(ctx, h);
 }
@@ -261,6 +265,7 @@ async fn laco(
     mut cmd: mpsc::UnboundedReceiver<Comando>,
     tx: flume::Sender<Evento>,
     propria: Arc<Propria>,
+    vu_visivel: Arc<AtomicBool>,
 ) {
     let mut esp = iniciar_espectador(&d);
     let mut eventos = esp.eventos();
@@ -325,14 +330,14 @@ async fn laco(
                 log::info!("transmissão (tela): tarefa recolhida");
                 if let Some(p) = pendente {
                     log::info!("transmissão (tela): começando a que esperava a anterior encerrar");
-                    comecar_transmissao(p, &d, &tx, &propria, &mut vaga_tela);
+                    comecar_transmissao(p, &d, &tx, &propria, &vu_visivel, &mut vaga_tela);
                 }
             }
             pendente = vaga_camera.terminou(), if vaga_camera.ocupada() => {
                 log::info!("transmissão (câmera): tarefa recolhida");
                 if let Some(p) = pendente {
                     log::info!("transmissão (câmera): começando a que esperava a anterior encerrar");
-                    comecar_transmissao(p, &d, &tx, &propria, &mut vaga_camera);
+                    comecar_transmissao(p, &d, &tx, &propria, &vu_visivel, &mut vaga_camera);
                 }
             }
             c = cmd.recv() => {
@@ -353,7 +358,10 @@ async fn laco(
                         if let Some(t) = tiles.get(&emissor) { t.receptor.volume(v); }
                     }
                     Comando::Mudo(emissor, m) => {
-                        if let Some(t) = tiles.get(&emissor) { t.receptor.mudo(m); }
+                        if let Some(t) = tiles.get(&emissor) {
+                            t.mudo.store(m, Ordering::Relaxed);
+                            t.receptor.mudo(m);
+                        }
                     }
                     Comando::Renomear(nome) => {
                         d.nome = nome;
@@ -372,7 +380,7 @@ async fn laco(
                             Fonte::Camera => &mut vaga_camera,
                         };
                         match vaga.pedir(p) {
-                            Some(p) => comecar_transmissao(p, &d, &tx, &propria, vaga),
+                            Some(p) => comecar_transmissao(p, &d, &tx, &propria, &vu_visivel, vaga),
                             None => log::info!(
                                 "transmissão: a anterior ainda está encerrando; esta começa logo depois"
                             ),
@@ -450,6 +458,7 @@ fn ligar_tile(
 ) -> Tile {
     let receptor = a.receptor.clone();
     let parar = Arc::new(AtomicBool::new(false));
+    let mudo = Arc::new(AtomicBool::new(false));
 
     // quadros → painel (só o mais novo importa)
     let quadros = receptor.quadros();
@@ -465,7 +474,8 @@ fn ligar_tile(
                     painel.publicar(QuadroTela {
                         largura: q.largura,
                         altura: q.altura,
-                        rgba: q.rgba,
+                        formato: Formato::Nv12(q.cor),
+                        pixels: q.nv12,
                     });
                 }
                 Err(flume::RecvTimeoutError::Timeout) => {}
@@ -476,11 +486,15 @@ fn ligar_tile(
             }
         });
 
-    // eventos do receptor → interface (o nível do som vem bem mais rápido: no máx. 15/s)
+    // eventos do receptor → interface (o nível do som vem bem mais rápido: no máx. 15/s;
+    // silêncio repetido ou tile silenciado não acorda a UI)
     let eventos = receptor.eventos();
     let p = parar.clone();
+    let mudo_ev = mudo.clone();
     tokio::spawn(async move {
         let mut ultimo_nivel = Instant::now() - Duration::from_secs(1);
+        let mut enviou_nivel = false;
+        let mut ultimo_zero = true;
         while let Ok(e) = eventos.recv_async().await {
             if p.load(Ordering::Relaxed) {
                 break;
@@ -496,11 +510,17 @@ fn ligar_tile(
                     resolucao: s.resolucao,
                 },
                 EventoReceptor::NivelAudio(n) => {
-                    if ultimo_nivel.elapsed() < Duration::from_millis(66) {
+                    if enviou_nivel && ultimo_nivel.elapsed() < Duration::from_millis(66) {
                         continue;
                     }
+                    let silencio = n < 1e-4 || mudo_ev.load(Ordering::Relaxed);
+                    if enviou_nivel && silencio && ultimo_zero {
+                        continue;
+                    }
+                    enviou_nivel = true;
+                    ultimo_zero = silencio;
                     ultimo_nivel = Instant::now();
-                    EventoTile::Nivel(n)
+                    EventoTile::Nivel(if silencio { 0.0 } else { n })
                 }
                 EventoReceptor::CandidatoLocal(_) => continue,
             };
@@ -514,6 +534,7 @@ fn ligar_tile(
         _assistindo: a,
         receptor,
         parar,
+        mudo,
     }
 }
 
@@ -543,6 +564,7 @@ pub fn fonte_de_teste() -> bool {
 fn fio_do_som(
     blocos: flume::Receiver<BlocoAudio>,
     mudo: Arc<AtomicBool>,
+    vu_visivel: Arc<AtomicBool>,
     tx: flume::Sender<Evento>,
 ) -> flume::Receiver<BlocoAudio> {
     let (saida, rx) = flume::bounded(200);
@@ -551,16 +573,29 @@ fn fio_do_som(
         .spawn(move || {
             let mut pico = 0.0f32;
             let mut n = 0u32;
+            let mut ultimo_zero = true;
             while let Ok(mut b) = blocos.recv() {
+                let visivel = vu_visivel.load(Ordering::Relaxed);
                 if mudo.load(Ordering::Relaxed) {
                     b.amostras.iter_mut().for_each(|a| *a = 0.0);
-                } else {
+                    pico = 0.0;
+                } else if visivel {
                     pico = b.amostras.iter().fold(pico, |m, a| m.max(a.abs()));
                 }
-                n += 1;
-                // ~15 por segundo (blocos de 10 ms)
-                if n >= 7 {
-                    let _ = tx.try_send(Evento::VuEu(pico.min(1.0)));
+                if visivel {
+                    n += 1;
+                    // ~15 por segundo (blocos de 10 ms); silêncio repetido não acorda a UI
+                    if n >= 7 {
+                        let v = pico.min(1.0);
+                        let zero = v < 1e-4;
+                        if !zero || !ultimo_zero {
+                            let _ = tx.try_send(Evento::VuEu(if zero { 0.0 } else { v }));
+                            ultimo_zero = zero;
+                        }
+                        pico = 0.0;
+                        n = 0;
+                    }
+                } else {
                     pico = 0.0;
                     n = 0;
                 }
@@ -617,6 +652,7 @@ async fn transmitir(
     tx: flume::Sender<Evento>,
     mut cmd: mpsc::UnboundedReceiver<CmdTx>,
     propria: Arc<Propria>,
+    vu_visivel: Arc<AtomicBool>,
 ) {
     let fonte = p.fonte;
     let enviar = |e: EventoTransmissao| {
@@ -626,7 +662,16 @@ async fn transmitir(
     // "Cancelar" vale desde já: o portal recebe o aviso e fecha a sessão (e a janela de
     // escolha) antes de a tarefa acabar.
     let (cancelar, cancelado) = tokio::sync::watch::channel(false);
-    let iniciar = iniciar_transmissao(&p, &d, convite, &tx, &enviar, cancelado, &propria);
+    let iniciar = iniciar_transmissao(
+        &p,
+        &d,
+        convite,
+        &tx,
+        &enviar,
+        cancelado,
+        &propria,
+        &vu_visivel,
+    );
     let mut iniciar = std::pin::pin!(iniciar);
     let mut pela_pessoa = false;
     let r = tokio::select! {
@@ -644,7 +689,7 @@ async fn transmitir(
     match r {
         Ok(mut t) => {
             if !pela_pessoa {
-                let motivo = t.rodar(&mut cmd, &enviar).await;
+                let motivo = t.rodar(fonte, &mut cmd, &enviar).await;
                 log::info!("transmissão ({fonte:?}): terminou ({motivo})");
             }
             t.encerrar(&propria, fonte).await;
@@ -780,6 +825,7 @@ struct Transmissao {
     resolucao: Option<(u32, u32)>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn iniciar_transmissao(
     p: &PedidoTransmissao,
     d: &Destino,
@@ -788,6 +834,7 @@ async fn iniciar_transmissao(
     enviar: &impl Fn(EventoTransmissao),
     cancelar: tokio::sync::watch::Receiver<bool>,
     propria: &Arc<Propria>,
+    vu_visivel: &Arc<AtomicBool>,
 ) -> Result<Transmissao, String> {
     let teste = fonte_de_teste();
     let mudo = Arc::new(AtomicBool::new(p.silenciado));
@@ -802,7 +849,11 @@ async fn iniciar_transmissao(
             largura: 1280,
             altura: 720,
             fps: 30,
-            padrao: "ball".into(),
+            // qualquer valor que não seja "1" é o padrão do videotestsrc (ex.: smpte)
+            padrao: std::env::var("BIFROST_FONTE_TESTE")
+                .ok()
+                .filter(|v| v != "1")
+                .unwrap_or_else(|| "ball".into()),
         }
     } else {
         let aberta = match p.fonte {
@@ -835,13 +886,23 @@ async fn iniciar_transmissao(
     let (audio, som) = if camera {
         (None, "Sem som (câmera)".to_string())
     } else if teste {
-        let rx = fio_do_som(som_de_teste(parar_teste.clone()), mudo.clone(), tx.clone());
+        let rx = fio_do_som(
+            som_de_teste(parar_teste.clone()),
+            mudo.clone(),
+            vu_visivel.clone(),
+            tx.clone(),
+        );
         (Some(FonteAudio::Blocos(rx)), "Som de teste".to_string())
     } else {
         let sel = selecao(&p.programas);
         match tokio::task::spawn_blocking(move || CapturaAudio::programas(sel)).await {
             Ok(Ok(c)) => {
-                let rx = fio_do_som(c.blocos().clone(), mudo.clone(), tx.clone());
+                let rx = fio_do_som(
+                    c.blocos().clone(),
+                    mudo.clone(),
+                    vu_visivel.clone(),
+                    tx.clone(),
+                );
                 captura = Some(c);
                 (
                     Some(FonteAudio::Blocos(rx)),
@@ -886,7 +947,8 @@ async fn iniciar_transmissao(
             painel.publicar(QuadroTela {
                 largura: q.largura,
                 altura: q.altura,
-                rgba: q.rgba.into(),
+                formato: Formato::Rgba,
+                pixels: q.rgba.into(),
             })
         }),
     };
@@ -1010,6 +1072,7 @@ impl Transmissao {
     /// Fica no ar até parar; devolve o motivo (para o log).
     async fn rodar(
         &mut self,
+        fonte: Fonte,
         cmd: &mut mpsc::UnboundedReceiver<CmdTx>,
         enviar: &impl Fn(EventoTransmissao),
     ) -> String {
@@ -1022,6 +1085,7 @@ impl Transmissao {
         let mut repasse = false;
         let mut problema: Option<String> = None;
         let mut quem: Vec<PeerId> = Vec::new();
+        let mut ultimas_medidas: Option<Medidas> = None;
         loop {
             tokio::select! {
                 e = eventos.recv_async() => {
@@ -1067,14 +1131,26 @@ impl Transmissao {
                         enviar(EventoTransmissao::Erro(format!("A transmissão parou. {e}")));
                         return format!("a pipeline parou: {e}");
                     }
-                    enviar(EventoTransmissao::Medidas(Medidas {
+                    if pipeline.terminou() {
+                        let msg = match fonte {
+                            Fonte::Tela => "A janela ou tela compartilhada foi fechada.",
+                            Fonte::Camera => "A câmera foi desconectada.",
+                        };
+                        enviar(EventoTransmissao::Erro(msg.into()));
+                        return "a fonte de vídeo encerrou (EOS)".into();
+                    }
+                    let medidas = Medidas {
                         resolucao: self.resolucao,
                         kbps,
                         assistindo,
                         via: Some(if repasse { "P2P + repasse".into() } else { "P2P".into() }),
                         problema: problema.clone(),
                         quem: quem.clone(),
-                    }));
+                    };
+                    if ultimas_medidas.as_ref() != Some(&medidas) {
+                        ultimas_medidas = Some(medidas.clone());
+                        enviar(EventoTransmissao::Medidas(medidas));
+                    }
                 }
                 c = cmd.recv() => match c {
                     None => return "o motor saiu".into(),

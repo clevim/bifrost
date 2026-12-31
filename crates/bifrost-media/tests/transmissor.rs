@@ -149,3 +149,58 @@ fn ofertas_stun_e_limites() {
     assert_eq!(t.espectadores(), 0, "ninguém conectou de verdade");
     drop(t);
 }
+
+#[test]
+fn transmissor_liga_e_pausa_codificador_conforme_espectadores() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Espiao {
+        ativo: Arc<AtomicBool>,
+    }
+    impl ControleCodificador for Espiao {
+        fn pedir_quadro_chave(&self) {}
+        fn definir_bitrate(&self, _kbps: u32) {}
+        fn definir_ativo(&self, ativo: bool) {
+            self.ativo.store(ativo, Ordering::Relaxed);
+        }
+    }
+
+    let ativo = Arc::new(AtomicBool::new(true));
+    let (_tx_midia, rx_midia) = flume::unbounded();
+    let t = Transmissor::iniciar(
+        ConfigTransmissor {
+            udp: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        },
+        rx_midia,
+        Arc::new(Espiao {
+            ativo: ativo.clone(),
+        }),
+    )
+    .unwrap();
+
+    // Sem espectadores, o transmissor pausa o codificador.
+    let fim = Instant::now() + Duration::from_secs(2);
+    while ativo.load(Ordering::Relaxed) {
+        assert!(Instant::now() < fim, "não pausou sem espectadores");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Chega oferta de um espectador: liga o codificador imediatamente.
+    let (_r1, _s1, o1) = oferta();
+    t.aceitar_oferta(1, &o1).unwrap();
+    let fim = Instant::now() + Duration::from_secs(2);
+    while !ativo.load(Ordering::Relaxed) {
+        assert!(Instant::now() < fim, "não ligou ao receber oferta");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Último espectador sai: volta a pausar.
+    t.remover(1);
+    let fim = Instant::now() + Duration::from_secs(2);
+    while ativo.load(Ordering::Relaxed) {
+        assert!(Instant::now() < fim, "não pausou depois que o último saiu");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(t);
+}

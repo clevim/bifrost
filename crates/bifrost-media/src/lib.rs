@@ -10,7 +10,7 @@
 //!   `bifrost-server`, oferta/candidatos pela sinalização, STUN (srflx), eventos e
 //!   estatísticas por espectador, bitrate pelo menor (TWCC).
 //! - [`receptor`]: o lado de quem assiste no app: str0m recvonly, decodificação por
-//!   GStreamer (o melhor decodificador que funciona) até RGBA, som com volume/mudo e
+//!   GStreamer (o melhor decodificador que funciona) até NV12, som com volume/mudo e
 //!   nível para o VU, sincronia de áudio e vídeo pelo RTCP SR.
 //! - [`stun`]: cliente STUN mínimo (Binding) usado pelo transmissor e pelo receptor.
 //! - [`h264`] e [`opus`]: utilidades pequenas de bitstream (achar SPS/PPS/IDR, TOC).
@@ -46,7 +46,9 @@ use std::sync::Arc;
 pub use codificador::Codificador;
 pub use envio::{ConfigEnvio, ServidorWebRtc};
 pub use pipeline::{ConfigPipeline, FonteAudio, FonteVideo, Pipeline};
-pub use receptor::{ConfigReceptor, EstatisticaReceptor, EventoReceptor, QuadroVideo, Receptor};
+pub use receptor::{
+    ConfigReceptor, CorYuv, EstatisticaReceptor, EventoReceptor, QuadroVideo, Receptor,
+};
 pub use transmissor::{ConfigTransmissor, EstatisticaPeer, EventoTransmissor, PeerId, Transmissor};
 
 /// Qual faixa um quadro codificado carrega.
@@ -79,6 +81,8 @@ pub trait ControleCodificador: Send + Sync {
     fn pedir_quadro_chave(&self);
     /// Ajusta o bitrate do vídeo em kbit/s, com a pipeline rodando.
     fn definir_bitrate(&self, kbps: u32);
+    /// Liga ou pausa a codificação (sem espectadores conectados, economiza CPU e GPU).
+    fn definir_ativo(&self, _ativo: bool) {}
 }
 
 /// Erros da mídia.

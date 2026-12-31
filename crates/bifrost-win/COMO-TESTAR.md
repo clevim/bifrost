@@ -1,8 +1,8 @@
 # Como testar o bifrost-win no Windows (prova 2)
 
-Nada desta crate foi executado no Windows ainda: ela só foi compilada (`cargo check` e
-`cargo clippy` para `x86_64-pc-windows-msvc`) a partir do Linux. Esta prova é o primeiro
-teste de verdade. Ela captura o monitor principal e o áudio de um programa, codifica o vídeo
+O app já abriu no Wine (entrada, sala e seletor de tela), mas captura, codificação por
+hardware e áudio por programa ainda não rodaram num Windows de verdade. Esta prova testa
+isso sem o app. Ela captura o monitor principal e o áudio de um programa, codifica o vídeo
 em H.264 e grava dois arquivos por 10 segundos:
 
 - `prova.h264`: vídeo H.264 Annex-B (o mesmo formato que vai para a transmissão);

@@ -55,7 +55,8 @@ fn main() -> iced::Result {
             // iced_winit em info despeja os atributos da janela, com os bytes do ícone
             // (dezenas de milhares de linhas) a cada abertura
             .default_filter_or(
-                "info,str0m=warn,wgpu=warn,naga=warn,iced_wgpu=warn,iced_winit=warn",
+                "info,str0m=warn,wgpu=warn,wgpu_hal=error,naga=warn,iced_wgpu=warn,iced_winit=warn,\
+                 zbus=warn,tracing=warn",
             ),
     )
     .init();
@@ -121,6 +122,8 @@ pub struct App {
     pub aviso: Option<(String, Instant)>,
     /// A abertura da logo começa no primeiro quadro desenhado (a GPU pode demorar a subir).
     pub desenhou: bool,
+    /// Última vez que o mouse andou sobre uma tela cheia.
+    pub mexeu: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -176,6 +179,8 @@ pub enum Message {
     Fechar(motor::PeerId),
     Destacar(AlvoTile),
     TelaCheia(AlvoTile),
+    /// O mouse andou sobre um tile em tela cheia (mostra os controles).
+    MouseMexeu,
     /// Soltar (detach) uma live ou câmera em uma janela separada.
     Soltar(AlvoTile),
     /// Reacoplar a janela destacada de volta na janela principal.
@@ -250,6 +255,7 @@ impl App {
             sabe_minimizada: true,
             aviso: None,
             desenhou: false,
+            mexeu: agora,
         };
         let sistema = Task::perform(
             async {
@@ -308,7 +314,7 @@ impl App {
 
     /// Alguma animação de interface (não as de GPU) andando agora?
     fn animando(&self) -> bool {
-        if self.reduzir {
+        if self.reduzir || self.minimizada {
             return false;
         }
         let t = self.agora;
@@ -363,6 +369,13 @@ impl App {
                 subs.push(iced::time::every(Duration::from_millis(250)).map(Message::Quadro));
             }
         }
+        if let Tela::Sala(s) = &self.tela {
+            // tela cheia: relê o relógio para esconder os controles com o mouse parado
+            let cheia = s.cheia.is_some() || s.soltas.values().any(|j| j.cheia);
+            if cheia && movimento::decorrido(self.mexeu, self.agora) < 3.0 {
+                subs.push(iced::time::every(Duration::from_millis(500)).map(Message::Quadro));
+            }
+        }
         Subscription::batch(subs)
     }
 
@@ -374,7 +387,34 @@ impl App {
                 s.mensagem = (titulo, self.agora);
             }
         }
+        self.sincronizar_segundo_plano();
         t
+    }
+
+    /// Pausa a prévia local na pipeline e os eventos de VU quando nada na tela os mostra
+    /// (janela minimizada, em segundo plano sem painel de ajustes, modo grafo ou tela cheia).
+    fn sincronizar_segundo_plano(&self) {
+        let Tela::Sala(s) = &self.tela else {
+            return;
+        };
+        let mostrar_grafo = s.ver_grafo || !s.tem_tiles_no_palco();
+        for fonte in [Fonte::Tela, Fonte::Camera] {
+            let alvo = AlvoTile::Propria(fonte);
+            let visivel_em_solta = s
+                .soltas
+                .values()
+                .any(|j| j.alvo == alvo && !j.minimizada);
+            let visivel_na_principal = !self.minimizada
+                && !s.esta_solto(alvo)
+                && !mostrar_grafo
+                && (s.cheia.is_none() || s.cheia == Some(alvo));
+            s.motor
+                .pausar_propria(fonte, !(visivel_em_solta || visivel_na_principal));
+        }
+        let vu_visivel = !self.minimizada
+            && s.cheia.is_none()
+            && (s.ajustes_abertos || (self.focada && mostrar_grafo));
+        s.motor.definir_vu_visivel(vu_visivel);
     }
 
     fn atualizar(&mut self, m: Message) -> Task<Message> {
@@ -394,13 +434,32 @@ impl App {
                 }
                 Task::none()
             }
+            Message::MouseMexeu => {
+                self.mexeu = self.agora;
+                Task::none()
+            }
             Message::JanelaAberta(id) => sistema::icone_da_barra(id),
             Message::Janela(id, e) => {
                 if id != self.janela {
                     // Janela destacada (pop-out): fechar no X reacopla na janela principal
-                    // sem encerrar a transmissão.
-                    if matches!(e, window::Event::CloseRequested) {
-                        return self.acoplar_janela(id);
+                    // sem encerrar a transmissão; minimizada, pausa redesenho e prévia.
+                    match e {
+                        window::Event::CloseRequested => return self.acoplar_janela(id),
+                        window::Event::Focused => {
+                            if let Tela::Sala(s) = &mut self.tela {
+                                if let Some(j) = s.soltas.get_mut(&id) {
+                                    j.minimizada = false;
+                                }
+                            }
+                        }
+                        window::Event::Resized(t) => {
+                            if let Tela::Sala(s) = &mut self.tela {
+                                if let Some(j) = s.soltas.get_mut(&id) {
+                                    j.minimizada = t.width < 1.0 || t.height < 1.0;
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                     return Task::none();
                 }
@@ -1181,6 +1240,7 @@ impl App {
                     (window::Mode::Fullscreen, Some(alvo))
                 };
                 s.cheia = nova;
+                self.mexeu = self.agora;
                 window::set_mode(janela_principal, modo)
             }
             Message::Soltar(alvo) => {
@@ -1215,6 +1275,7 @@ impl App {
                         alvo,
                         fixa: false,
                         cheia: false,
+                        minimizada: false,
                     },
                 );
                 if s.destaque == Some(alvo) {
@@ -1248,6 +1309,7 @@ impl App {
             Message::TelaCheiaJanela(wid) => {
                 if let Some(j) = s.soltas.get_mut(&wid) {
                     j.cheia = !j.cheia;
+                    self.mexeu = self.agora;
                     let modo = if j.cheia {
                         window::Mode::Fullscreen
                     } else {

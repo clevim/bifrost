@@ -258,6 +258,10 @@ pub struct Propria {
     ligado_camera: Arc<AtomicBool>,
     ver_camera: AtomicBool,
     ver_tela: AtomicBool,
+    /// Oculta pela interface (janela minimizada, modo grafo ou outra tela cheia):
+    /// pausa o ramo local na pipeline sem perder a escolha da pessoa.
+    pausar_tela: AtomicBool,
+    pausar_camera: AtomicBool,
 }
 
 /// A vista própria enquanto há transmissão.
@@ -279,23 +283,54 @@ impl Default for Propria {
             ligado_camera: Arc::new(AtomicBool::new(false)),
             ver_camera: AtomicBool::new(true),
             ver_tela: AtomicBool::new(false),
+            pausar_tela: AtomicBool::new(false),
+            pausar_camera: AtomicBool::new(false),
         }
     }
 }
 
 impl Propria {
-    fn slot(&self, fonte: Fonte) -> (&Mutex<Option<VistaPropria>>, &Arc<AtomicBool>, &AtomicBool) {
+    fn slot(
+        &self,
+        fonte: Fonte,
+    ) -> (
+        &Mutex<Option<VistaPropria>>,
+        &Arc<AtomicBool>,
+        &AtomicBool,
+        &AtomicBool,
+    ) {
         match fonte {
-            Fonte::Tela => (&self.tela, &self.ligado_tela, &self.ver_tela),
-            Fonte::Camera => (&self.camera, &self.ligado_camera, &self.ver_camera),
+            Fonte::Tela => (
+                &self.tela,
+                &self.ligado_tela,
+                &self.ver_tela,
+                &self.pausar_tela,
+            ),
+            Fonte::Camera => (
+                &self.camera,
+                &self.ligado_camera,
+                &self.ver_camera,
+                &self.pausar_camera,
+            ),
         }
+    }
+
+    fn atualizar_ligado(&self, fonte: Fonte) {
+        let (_, ligado, escolha, pausar) = self.slot(fonte);
+        let ativo = self.transmitindo(fonte)
+            && escolha.load(Ordering::Relaxed)
+            && !pausar.load(Ordering::Relaxed);
+        ligado.store(ativo, Ordering::Relaxed);
     }
 
     /// Uma transmissão começou: painel novo e a chave que o ramo local da pipeline lê.
     pub fn abrir(&self, fonte: Fonte) -> (Arc<Painel>, Arc<AtomicBool>) {
-        let (atual, ligado, escolha) = self.slot(fonte);
+        let (atual, ligado, escolha, pausar) = self.slot(fonte);
         let painel = Painel::novo();
-        ligado.store(escolha.load(Ordering::Relaxed), Ordering::Relaxed);
+        ligado.store(
+            escolha.load(Ordering::Relaxed) && !pausar.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
         if let Ok(mut s) = atual.lock() {
             *s = Some(VistaPropria {
                 painel: painel.clone(),
@@ -308,7 +343,7 @@ impl Propria {
 
     /// A transmissão dessa fonte acabou.
     pub fn fechar(&self, fonte: Fonte) {
-        let (atual, ligado, _) = self.slot(fonte);
+        let (atual, ligado, _, _) = self.slot(fonte);
         ligado.store(false, Ordering::Relaxed);
         if let Ok(mut s) = atual.lock() {
             *s = None;
@@ -317,23 +352,23 @@ impl Propria {
 
     /// A vista de uma fonte, se ela está no ar e a pessoa quer ver.
     pub fn visivel(&self, fonte: Fonte) -> Option<VistaPropria> {
-        let (atual, ligado, _) = self.slot(fonte);
+        let (atual, _, escolha, _) = self.slot(fonte);
         let v = atual.lock().ok()?.clone()?;
-        ligado.load(Ordering::Relaxed).then_some(v)
+        escolha.load(Ordering::Relaxed).then_some(v)
     }
 
     /// Esta fonte está transmitindo (com ou sem vista ligada)?
     pub fn transmitindo(&self, fonte: Fonte) -> bool {
-        let (atual, _, _) = self.slot(fonte);
+        let (atual, _, _, _) = self.slot(fonte);
         atual.lock().ok().is_some_and(|s| s.is_some())
     }
 
     /// Liga ou desliga a vista da fonte (e guarda para a próxima transmissão).
     pub fn mostrar(&self, fonte: Fonte, ver: bool) {
-        let (atual, ligado, escolha) = self.slot(fonte);
+        let (atual, _, escolha, _) = self.slot(fonte);
         escolha.store(ver, Ordering::Relaxed);
         if self.transmitindo(fonte) {
-            ligado.store(ver, Ordering::Relaxed);
+            self.atualizar_ligado(fonte);
             log::info!(
                 "vista própria ({}): {}",
                 if fonte == Fonte::Camera {
@@ -352,12 +387,21 @@ impl Propria {
             }
         }
     }
+
+    /// Pausa ou retoma a entrega de quadros do ramo local (sem mudar a escolha da pessoa).
+    pub fn definir_pausado(&self, fonte: Fonte, pausado: bool) {
+        let (_, _, _, pausar) = self.slot(fonte);
+        if pausar.swap(pausado, Ordering::Relaxed) != pausado {
+            self.atualizar_ligado(fonte);
+        }
+    }
 }
 
 /// O motor rodando. Soltar o motor (e o canal de comandos) encerra tudo.
 pub struct Motor {
     cmd: tokio::sync::mpsc::UnboundedSender<Comando>,
     propria: Arc<Propria>,
+    vu_visivel: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for Motor {
@@ -373,8 +417,16 @@ impl Motor {
         let (cmd, rx_cmd) = tokio::sync::mpsc::unbounded_channel();
         let (tx, rx) = flume::unbounded();
         let propria = Arc::new(Propria::default());
-        nucleo::rodar(destino, rx_cmd, tx, propria.clone());
-        (Motor { cmd, propria }, rx)
+        let vu_visivel = Arc::new(AtomicBool::new(true));
+        nucleo::rodar(destino, rx_cmd, tx, propria.clone(), vu_visivel.clone());
+        (
+            Motor {
+                cmd,
+                propria,
+                vu_visivel,
+            },
+            rx,
+        )
     }
 
     pub fn enviar(&self, c: Comando) {
@@ -394,6 +446,16 @@ impl Motor {
     /// Ver ou esconder o tile próprio (vale na hora, sem passar pelo laço do motor).
     pub fn mostrar_propria(&self, fonte: Fonte, ver: bool) {
         self.propria.mostrar(fonte, ver);
+    }
+
+    /// Pausa ou retoma a prévia local na pipeline quando ela não está aparecendo na tela.
+    pub fn pausar_propria(&self, fonte: Fonte, pausado: bool) {
+        self.propria.definir_pausado(fonte, pausado);
+    }
+
+    /// Indica se o medidor VU do seu som está visível (fora da tela, evita acordar a UI).
+    pub fn definir_vu_visivel(&self, visivel: bool) {
+        self.vu_visivel.store(visivel, Ordering::Relaxed);
     }
 }
 
@@ -461,5 +523,30 @@ mod testes {
         };
         let t = format!("{d:?}");
         assert!(!t.contains("segredo") && !t.contains("conviteA") && !t.contains("conviteB"));
+    }
+
+    #[test]
+    fn propria_pausada_mantem_escolha_e_desliga_ramo() {
+        let p = Propria::default();
+        let (_painel, ligado) = p.abrir(Fonte::Camera);
+        assert!(p.visivel(Fonte::Camera).is_some());
+        assert!(ligado.load(Ordering::Relaxed));
+
+        // Janela minimizada / modo grafo: a escolha fica, mas o ramo local para.
+        p.definir_pausado(Fonte::Camera, true);
+        assert!(p.visivel(Fonte::Camera).is_some());
+        assert!(!ligado.load(Ordering::Relaxed));
+
+        // Voltou à vista: retoma sozinho.
+        p.definir_pausado(Fonte::Camera, false);
+        assert!(ligado.load(Ordering::Relaxed));
+
+        // Pessoa escondeu: despausar não religa.
+        p.mostrar(Fonte::Camera, false);
+        assert!(p.visivel(Fonte::Camera).is_none());
+        assert!(!ligado.load(Ordering::Relaxed));
+        p.definir_pausado(Fonte::Camera, true);
+        p.definir_pausado(Fonte::Camera, false);
+        assert!(!ligado.load(Ordering::Relaxed));
     }
 }

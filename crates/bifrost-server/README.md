@@ -128,9 +128,9 @@ Para várias telas na mesma sala, o primeiro `emissor` imprime a linha
 exemplo).
 
 Espectadores com rota `repasse` (do 5º em diante) oferecem ao repasse
-(`"para": null`), mas o emissor ainda **não publica no repasse** (o `Emissor` só
-registra no log o `rota: repasse` que recebe): eles entram e ficam sem vídeo até isso
-existir. Rota `arvore` e `reserva` também não estão prontas.
+(`"para": null`), e o emissor publica nele ao receber `rota: repasse`. Quem tem rota
+direta e refaz a oferta ao mesmo emissor três vezes em 2 minutos (o P2P não conecta,
+como em CGNAT simétrico) recebe `rota_de` com `repasse`. A rota `arvore` não está pronta.
 
 ## Protocolo do repasse
 
