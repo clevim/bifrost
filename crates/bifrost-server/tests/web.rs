@@ -89,11 +89,21 @@ async fn pagina_servida_com_csp() {
     assert_eq!(st, 304);
     assert!(corpo.is_empty());
 
+    // Páginas institucionais (Termos e Privacidade) para verificação do app no Discord.
+    for doc in ["/termos", "/privacidade"] {
+        let (st, cab, corpo) = get(a, doc, "").await;
+        assert_eq!(st, 200, "{doc}");
+        assert!(cab.contains("content-type: text/html"), "{doc}: {cab}");
+        assert!(!corpo.contains("http://") && !corpo.contains("https://"));
+    }
+
     // Caminhos estranhos não servem nada.
     for ruim in [
         "/web/../Cargo.toml",
         "/web/nada.js",
         "/web/index.html",
+        "/web/termos.html",
+        "/web/privacidade.html",
         "/sala/a.b",
         "/sala/",
     ] {

@@ -541,7 +541,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bifrost-app"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "bifrost-audio",
  "bifrost-capture",
@@ -568,7 +568,7 @@ dependencies = [
 
 [[package]]
 name = "bifrost-audio"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "bifrost-win",
  "env_logger",
@@ -584,7 +584,7 @@ dependencies = [
 
 [[package]]
 name = "bifrost-capture"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "ashpd",
  "env_logger",
@@ -601,7 +601,7 @@ dependencies = [
 
 [[package]]
 name = "bifrost-core"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "aes-gcm",
  "ed25519-dalek",
@@ -618,7 +618,7 @@ dependencies = [
 
 [[package]]
 name = "bifrost-fx"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "bytemuck",
  "png 0.18.1",
@@ -629,7 +629,7 @@ dependencies = [
 
 [[package]]
 name = "bifrost-media"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "bifrost-audio",
  "bifrost-core",
@@ -648,7 +648,7 @@ dependencies = [
 
 [[package]]
 name = "bifrost-prova"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "bifrost-audio",
  "bifrost-capture",
@@ -665,7 +665,7 @@ dependencies = [
 
 [[package]]
 name = "bifrost-server"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -690,7 +690,7 @@ dependencies = [
 
 [[package]]
 name = "bifrost-sinal"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "axum",
  "bifrost-core",
@@ -714,7 +714,7 @@ dependencies = [
 
 [[package]]
 name = "bifrost-win"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "windows 0.101.0",
  "windows-core 0.101.0",

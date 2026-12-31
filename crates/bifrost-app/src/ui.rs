@@ -1,6 +1,7 @@
 //! As telas: entrada, sala (sem sidebar fixa — grafo vivo com menu radial e palco
 //! adaptativo com prioridade para tela + tira de câmeras) e janelas soltas (detach).
 
+use std::sync::LazyLock;
 use std::time::Instant;
 
 use iced::widget::{
@@ -18,6 +19,20 @@ use crate::sala::{self, AlvoTile, Conexao, EstadoEu, EstadoTile, JanelaSolta, Sa
 use crate::{icones, movimento, particulas, tema, video, App, Entrada, Message, Tela};
 
 pub const ID_NOME: &str = "editar-nome";
+
+const LOGO_ENTRADA_PNG: &[u8] = include_bytes!("../../../assets/logo-entrada.png");
+
+static LOGO_ENTRADA: LazyLock<Option<image::Handle>> = LazyLock::new(|| {
+    let d = png::Decoder::new(std::io::Cursor::new(LOGO_ENTRADA_PNG));
+    let mut leitor = d.read_info().ok()?;
+    let mut buf = vec![0; leitor.output_buffer_size()?];
+    let info = leitor.next_frame(&mut buf).ok()?;
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    buf.truncate(info.buffer_size());
+    Some(image::Handle::from_rgba(info.width, info.height, buf))
+});
 
 type El<'a> = Element<'a, Message>;
 
@@ -255,8 +270,16 @@ fn campo<'a>(
 
 fn entrada<'a>(app: &'a App, e: &'a Entrada) -> El<'a> {
     let pronto = !e.ocupado;
+    let logo_topo: El<'a> = match LOGO_ENTRADA.as_ref() {
+        Some(h) => container(image(h.clone()).width(136).height(136))
+            .center_x(Fill)
+            .into(),
+        None => container(logo_canvas(app, 200.0, 134.0, false, None))
+            .center_x(Fill)
+            .into(),
+    };
     let mut form = column![
-        container(logo_canvas(app, 200.0, 134.0, false, None)).center_x(Fill),
+        logo_topo,
         column![
             text("Bifröst").size(26).font(tema::FONTE_700),
             text("Tela, som e câmera, direto para quem você chamar.")

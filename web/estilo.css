@@ -169,6 +169,36 @@ button.primario:disabled { opacity: .6; cursor: default; }
 }
 .baixar-app:hover { color: var(--geada); text-decoration: underline; }
 
+/* ---------- Páginas institucionais (/termos, /privacidade) ---------- */
+body.doc-pagina { overflow: auto; }
+.doc-nav { display: flex; gap: 14px; font-size: 13.5px; }
+.doc-nav a { color: var(--apagado); text-decoration: none; }
+.doc-nav a:hover { color: var(--geada); }
+.doc-conteudo {
+  position: relative;
+  z-index: 1;
+  width: min(740px, 100%);
+  margin: 0 auto;
+  padding: 28px 18px 48px;
+}
+.doc-cartao {
+  padding: 28px 30px;
+  border-radius: calc(var(--r) + 2px);
+  background: color-mix(in srgb, var(--sup) 94%, transparent);
+  border: 1px solid var(--linha);
+}
+.doc-cartao h1 { margin: 0 0 6px; font-size: 24px; font-weight: 700; }
+.doc-cartao h2 { margin: 22px 0 8px; font-size: 16.5px; font-weight: 600; color: var(--foco); }
+.doc-cartao p, .doc-cartao li { color: var(--geada); line-height: 1.6; }
+.doc-cartao ul { padding-left: 20px; }
+.doc-cartao code {
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--chao);
+  border: 1px solid var(--linha);
+  font-size: 13px;
+}
+
 /* ---------- Sala ---------- */
 .sala { position: relative; z-index: 1; flex: 1; min-height: 0; display: flex; }
 #menu {

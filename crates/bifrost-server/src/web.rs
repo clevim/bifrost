@@ -24,6 +24,16 @@ const ARQUIVOS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../web/index.html"),
     ),
     (
+        "termos.html",
+        "text/html; charset=utf-8",
+        include_bytes!("../../../web/termos.html"),
+    ),
+    (
+        "privacidade.html",
+        "text/html; charset=utf-8",
+        include_bytes!("../../../web/privacidade.html"),
+    ),
+    (
         "app.js",
         "text/javascript; charset=utf-8",
         include_bytes!("../../../web/app.js"),
@@ -78,8 +88,18 @@ pub fn rotas<S: Clone + Send + Sync + 'static>() -> Router<S> {
     Router::new()
         .route("/", get(pagina))
         .route("/sala/{sala}", get(pagina_sala))
+        .route("/termos", get(pagina_termos))
+        .route("/privacidade", get(pagina_privacidade))
         .route("/baixar", get(baixar))
         .route("/web/{arquivo}", get(arquivo))
+}
+
+async fn pagina_termos(h: HeaderMap) -> Response {
+    servir("termos.html", &h)
+}
+
+async fn pagina_privacidade(h: HeaderMap) -> Response {
+    servir("privacidade.html", &h)
 }
 
 async fn baixar() -> Response {
@@ -177,7 +197,7 @@ async fn pagina_sala(Path(sala): Path<String>, h: HeaderMap) -> Response {
 }
 
 async fn arquivo(Path(nome): Path<String>, h: HeaderMap) -> Response {
-    if nome == "index.html" {
+    if matches!(nome.as_str(), "index.html" | "termos.html" | "privacidade.html") {
         return (StatusCode::NOT_FOUND, "nada aqui").into_response();
     }
     servir(&nome, &h)
