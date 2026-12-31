@@ -100,6 +100,8 @@ fn view_janela_solta<'a>(app: &'a App, wid: window::Id) -> El<'a> {
                 .into(),
         },
     };
+    let transparente = cfg!(not(windows)) && j.opacidade < 0.99;
+    let alfa_barra = j.opacidade.max(0.45);
     let corpo: El = if !j.moldura_limpa && !j.cheia {
         let info = row![
             logo_canvas(app, 22.0, 14.0, s.eu.no_ar(), s.ar_mudou),
@@ -140,7 +142,17 @@ fn view_janela_solta<'a>(app: &'a App, wid: window::Id) -> El<'a> {
         })
         .height(34)
         .center_y(34)
-        .style(tema::cabecalho);
+        .style(move |t: &iced::Theme| {
+            if transparente {
+                container::Style {
+                    background: Some(tema::alfa(tema::CEU, alfa_barra).into()),
+                    text_color: Some(tema::GEADA),
+                    ..Default::default()
+                }
+            } else {
+                tema::cabecalho(t)
+            }
+        });
 
         column![
             barra_solta,
@@ -153,7 +165,6 @@ fn view_janela_solta<'a>(app: &'a App, wid: window::Id) -> El<'a> {
     } else {
         video_corpo
     };
-    let transparente = j.opacidade < 0.99;
     let estilo = if transparente {
         |_: &iced::Theme| container::Style {
             background: Some(Color::TRANSPARENT.into()),
@@ -2527,7 +2538,7 @@ fn tile_proprio<'a>(
     let compacto = modo == ModoTile::Tira;
     let nome = if v.camera { "Sua câmera" } else { "Sua tela" };
     let (pausado, opacidade) = match modo {
-        ModoTile::Solta(_, j) => (j.minimizada, j.opacidade),
+        ModoTile::Solta(_, j) => (j.minimizada, if cfg!(windows) { 1.0 } else { j.opacidade }),
         _ => (app.minimizada, 1.0),
     };
     let imagem = shader(video::Tela {
@@ -2716,7 +2727,7 @@ fn tile_remoto<'a>(app: &'a App, s: &'a Sala, t: &'a Tile, modo: ModoTile) -> El
     let alvo = AlvoTile::Remoto(e);
     let compacto = modo == ModoTile::Tira;
     let (pausado, opacidade) = match modo {
-        ModoTile::Solta(_, j) => (j.minimizada, j.opacidade),
+        ModoTile::Solta(_, j) => (j.minimizada, if cfg!(windows) { 1.0 } else { j.opacidade }),
         _ => (app.minimizada, 1.0),
     };
     let imagem = shader(video::Tela {
@@ -3042,7 +3053,8 @@ fn envolver_tile<'a>(
         area = area.interaction(iced::mouse::Interaction::Hidden);
     }
     let destacado = s.destaque == Some(alvo) && modo == ModoTile::Palco;
-    let pip_transparente = matches!(modo, ModoTile::Solta(_, j) if j.opacidade < 0.99);
+    let pip_transparente =
+        cfg!(not(windows)) && matches!(modo, ModoTile::Solta(_, j) if j.opacidade < 0.99);
     container(area)
         .width(Fill)
         .height(Fill)

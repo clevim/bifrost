@@ -66,6 +66,27 @@ pub fn icone_da_barra(id: window::Id) -> Task<Message> {
     }
 }
 
+/// Opacidade real da janela destacada (PiP) no Windows (`WS_EX_LAYERED` + `LWA_ALPHA`),
+/// onde o swapchain DX12 do wgpu é sempre opaco. No Linux a transparência vem do compositor
+/// por canal alfa do swapchain.
+pub fn opacidade_da_janela(id: window::Id, opacidade: f32) -> Task<Message> {
+    #[cfg(windows)]
+    {
+        use window::raw_window_handle::RawWindowHandle;
+        window::run(id, move |w| {
+            if let Ok(RawWindowHandle::Win32(h)) = w.window_handle().map(|h| h.as_raw()) {
+                bifrost_win::opacidade_da_janela(h.hwnd.get(), opacidade);
+            }
+        })
+        .discard()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (id, opacidade);
+        Task::none()
+    }
+}
+
 /// No Wayland (e no X11 com GNOME/KDE) o ícone da barra de tarefas e o protocolo
 /// `bifrost://` vêm do `bifrost.desktop`. No Windows, o protocolo `bifrost://` fica em
 /// `HKCU\Software\Classes\bifrost` (não exige administrador, vale também para o portable).

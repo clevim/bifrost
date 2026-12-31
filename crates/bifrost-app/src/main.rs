@@ -73,6 +73,13 @@ fn main() -> iced::Result {
     iced::daemon(move || App::novo(rx_links.clone()), App::update, App::view)
         .title(App::titulo)
         .theme(|_: &App, _| tema::tema())
+        .style(|_, _| iced::theme::Style {
+            // Limpa o swapchain em transparente para que janelas destacadas (PiP) no
+            // Wayland/X11 mostrem o que está atrás; a janela principal pinta `CEU` opaco
+            // em 100% da área via `moldura_janela` / `fundo_ceu`.
+            background_color: iced::Color::TRANSPARENT,
+            text_color: tema::GEADA,
+        })
         .subscription(App::subscription)
         .font(FONTES[0])
         .font(FONTES[1])
@@ -283,6 +290,10 @@ impl App {
             min_size: Some(Size::new(760.0, 520.0)),
             icon: icone_da_janela(),
             decorations: false,
+            // No Linux (especialmente X11), pede visual ARGB já na primeira janela para
+            // que o compositor wgpu escolha `PreMultiplied` e as janelas PiP tenham
+            // transparência real; a janela principal continua opaca por cima.
+            transparent: cfg!(target_os = "linux"),
             // Deve corresponder ao StartupWMClass/ícone do arquivo .desktop para que
             // Wayland e X11 agrupem a janela com o ícone correto na barra de tarefas.
             #[cfg(target_os = "linux")]
@@ -1616,7 +1627,7 @@ impl App {
                     min_size: Some(Size::new(300.0, 180.0)),
                     icon: icone_da_janela(),
                     decorations: false,
-                    transparent: true,
+                    transparent: cfg!(not(windows)),
                     #[cfg(target_os = "linux")]
                     platform_specific: window::settings::PlatformSpecific {
                         application_id: "bifrost".into(),
@@ -1675,8 +1686,10 @@ impl App {
                     } else {
                         1.0
                     };
+                    sistema::opacidade_da_janela(wid, j.opacidade)
+                } else {
+                    Task::none()
                 }
-                Task::none()
             }
             Message::MolduraJanela(wid) => {
                 if let Some(j) = s.soltas.get_mut(&wid) {

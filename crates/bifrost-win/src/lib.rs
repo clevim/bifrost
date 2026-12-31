@@ -64,7 +64,7 @@ pub use fila::Recebido;
 #[cfg(windows)]
 pub use gpu::Gpu;
 #[cfg(windows)]
-pub use icone::{icone_da_janela, sem_animacoes};
+pub use icone::{icone_da_janela, opacidade_da_janela, sem_animacoes};
 #[cfg(windows)]
 pub use miniatura::{miniatura, Miniatura};
 #[cfg(windows)]
