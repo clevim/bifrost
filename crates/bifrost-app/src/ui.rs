@@ -40,15 +40,21 @@ pub fn view(app: &App, id: window::Id) -> El<'_> {
     if id != app.janela {
         return view_janela_solta(app, id);
     }
+    let cheia = matches!(&app.tela, Tela::Sala(s) if s.cheia.is_some());
     let corpo: El = match &app.tela {
         Tela::Entrada(e) => entrada(app, e),
         Tela::Sala(s) => tela_sala(app, s),
     };
-    container(corpo)
+    let envolvido = container(corpo)
         .width(Fill)
         .height(Fill)
-        .style(tema::fundo_ceu)
-        .into()
+        .style(if cheia {
+            tema::fundo_ceu
+        } else {
+            tema::moldura_janela
+        })
+        .into();
+    envolver_redimensionamento(app.janela, envolvido, cheia)
 }
 
 /// Conteúdo de uma janela destacada (pop-out) de live ou câmera.
@@ -87,14 +93,108 @@ fn view_janela_solta<'a>(app: &'a App, wid: window::Id) -> El<'a> {
             background: Some(Color::TRANSPARENT.into()),
             ..Default::default()
         }
-    } else {
+    } else if j.cheia {
         tema::palco
+    } else {
+        tema::moldura_janela
     };
-    container(corpo)
+    let janela = container(corpo)
         .width(Fill)
         .height(Fill)
         .style(estilo)
+        .into();
+    envolver_redimensionamento(wid, janela, j.cheia)
+}
+
+/// Zonas finas invisíveis (5 px) nas 8 bordas/cantos para redimensionar janelas sem barra do SO.
+fn envolver_redimensionamento<'a>(wid: window::Id, conteudo: El<'a>, tela_cheia: bool) -> El<'a> {
+    if tela_cheia {
+        return conteudo;
+    }
+    use iced::mouse::Interaction;
+    use window::Direction;
+    let b = 5.0;
+    let canto = |dir: Direction, cursor: Interaction| -> El<'static> {
+        mouse_area(space().width(b).height(b))
+            .interaction(cursor)
+            .on_press(Message::RedimensionarJanela(wid, dir))
+            .into()
+    };
+    let horiz = |dir: Direction| -> El<'static> {
+        mouse_area(space().width(Fill).height(b))
+            .interaction(Interaction::ResizingVertically)
+            .on_press(Message::RedimensionarJanela(wid, dir))
+            .into()
+    };
+    let vert = |dir: Direction| -> El<'static> {
+        mouse_area(space().width(b).height(Fill))
+            .interaction(Interaction::ResizingHorizontally)
+            .on_press(Message::RedimensionarJanela(wid, dir))
+            .into()
+    };
+
+    let moldura = column![
+        row![
+            canto(Direction::NorthWest, Interaction::ResizingDiagonallyDown),
+            horiz(Direction::North),
+            canto(Direction::NorthEast, Interaction::ResizingDiagonallyUp),
+        ]
+        .height(b),
+        row![
+            vert(Direction::West),
+            space().width(Fill).height(Fill),
+            vert(Direction::East),
+        ]
+        .height(Fill),
+        row![
+            canto(Direction::SouthWest, Interaction::ResizingDiagonallyUp),
+            horiz(Direction::South),
+            canto(Direction::SouthEast, Interaction::ResizingDiagonallyDown),
+        ]
+        .height(b),
+    ]
+    .width(Fill)
+    .height(Fill);
+
+    stack![conteudo, moldura].into()
+}
+
+/// Controles minimalistas da barra de título integrada (Minimizar, Maximizar, Fechar).
+fn controles_janela(wid: window::Id) -> El<'static> {
+    let btn = |h: &svg::Handle, dica: &'static str, perigo: bool, msg: Message| -> El<'static> {
+        let cor = if perigo { tema::GEADA } else { tema::APAGADO };
+        let b = button(icone(h, 13.5, cor))
+            .padding([6, 8])
+            .style(tema::botao_janela(perigo))
+            .on_press(msg);
+        tooltip(
+            b,
+            container(text(dica).size(11.5))
+                .padding([3, 7])
+                .style(tema::dica),
+            tooltip::Position::Bottom,
+        )
+        .gap(5)
         .into()
+    };
+    row![
+        btn(
+            &icones::MINIMIZAR,
+            "Minimizar",
+            false,
+            Message::MinimizarJanela(wid),
+        ),
+        btn(
+            &icones::MAXIMIZAR,
+            "Maximizar / Restaurar",
+            false,
+            Message::MaximizarJanela(wid),
+        ),
+        btn(&icones::X, "Fechar", true, Message::FecharJanela(wid)),
+    ]
+    .spacing(2)
+    .align_y(Alignment::Center)
+    .into()
 }
 
 // ---------------------------------------------------------------- peças
@@ -134,9 +234,19 @@ fn botao_largo<'a>(
 }
 
 fn botao_icone<'a>(h: &svg::Handle, dica: &'a str, ativo: bool, msg: Message) -> El<'a> {
-    let b = button(icone(h, 16.0, if ativo { tema::FOCO } else { tema::GEADA }))
-        .padding(6)
-        .style(tema::botao_icone(ativo))
+    botao_icone_cor(h, dica, ativo, tema::FOCO, msg)
+}
+
+fn botao_icone_cor<'a>(
+    h: &svg::Handle,
+    dica: &'a str,
+    ativo: bool,
+    cor_ativo: Color,
+    msg: Message,
+) -> El<'a> {
+    let b = button(icone(h, 15.5, if ativo { cor_ativo } else { tema::GEADA }))
+        .padding(7)
+        .style(tema::botao_icone_cor(ativo, cor_ativo))
         .on_press(msg);
     tooltip(
         b,
@@ -443,10 +553,26 @@ fn entrada<'a>(app: &'a App, e: &'a Entrada) -> El<'a> {
         .padding(Padding::from([26, 28]))
         .width(440)
         .style(tema::cartao_entrada);
+    let barra_topo = row![
+        mouse_area(space().width(Fill).height(38))
+            .on_press(Message::ArrastarJanela(app.janela))
+            .on_double_click(Message::MaximizarJanela(app.janela)),
+        container(controles_janela(app.janela)).padding([4, 10]),
+    ]
+    .width(Fill)
+    .align_y(Alignment::Center);
+
     stack![
         particulas_fundo(app, app.minimizada, false),
-        container(scrollable(container(cartao).center_x(Fill).padding(24)).style(tema::rolagem))
+        column![
+            barra_topo,
+            container(
+                scrollable(container(cartao).center_x(Fill).padding(20)).style(tema::rolagem)
+            )
             .center(Fill),
+        ]
+        .width(Fill)
+        .height(Fill),
     ]
     .into()
 }
@@ -593,22 +719,33 @@ fn cabecalho<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
         .link_copiado
         .is_some_and(|t| movimento::decorrido(t, app.agora) < 2.0);
 
-    let mut barra = row![
-        logo_canvas(app, 34.0, 22.0, s.eu.no_ar(), s.ar_mudou),
-        text("Bifröst").size(16.5).font(tema::FONTE_600),
-        // `Fill` e cortado: na janela estreita quem cede é o texto, não os botões
+    // Área esquerda arrastável (funciona como barra de título nativa, sem barra cinza do SO)
+    let area_arraste = mouse_area(
         container(
-            text(med)
-                .size(12.5)
-                .color(cor)
-                .font(tema::FONTE_500)
-                .wrapping(text::Wrapping::None)
+            row![
+                logo_canvas(app, 32.0, 21.0, s.eu.no_ar(), s.ar_mudou),
+                text("Bifröst").size(16.0).font(tema::FONTE_600),
+                container(
+                    text(med)
+                        .size(12.5)
+                        .color(cor)
+                        .font(tema::FONTE_500)
+                        .wrapping(text::Wrapping::None)
+                )
+                .width(Fill)
+                .clip(true),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
         )
         .width(Fill)
-        .clip(true),
-    ]
-    .spacing(10)
-    .align_y(Alignment::Center);
+        .height(Fill)
+        .align_y(Alignment::Center),
+    )
+    .on_press(Message::ArrastarJanela(app.janela))
+    .on_double_click(Message::MaximizarJanela(app.janela));
+
+    let mut barra = row![area_arraste].spacing(8).align_y(Alignment::Center);
 
     if let Some(a) = &app.atualizacao {
         let rotulo_up = if app.atualizando {
@@ -672,12 +809,19 @@ fn cabecalho<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
             "Ajustes, som e participantes",
             s.ajustes_abertos,
             Message::AlternarAjustes,
-        ));
+        ))
+        .push(container(space().width(1).height(18)).style(tema::linha))
+        .push(controles_janela(app.janela));
 
     container(barra)
-        .padding([0, 14])
-        .height(48)
-        .center_y(48)
+        .padding(Padding {
+            top: 0.0,
+            right: 10.0,
+            bottom: 0.0,
+            left: 14.0,
+        })
+        .height(46)
+        .center_y(46)
         .style(tema::cabecalho)
         .into()
 }
@@ -1732,111 +1876,175 @@ fn palco_grafo<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
         .into()
 }
 
-/// Barra inferior flutuante organizada por grupos: Tela | Câmera | Amigos ao vivo | Reações.
+/// Botão principal de canal no ar dentro de uma ilha da dock (ícone + ponto vivo;
+/// no hover vira vermelho suave indicando encerrar ao clicar — sem texto cortado).
+fn botao_canal_vivo<'a>(
+    h: &svg::Handle,
+    dica: &'a str,
+    cor: Color,
+    msg: Message,
+) -> El<'a> {
+    let ponto = container(space().width(6).height(6)).style(move |_: &iced::Theme| {
+        container::Style {
+            background: Some(cor.into()),
+            border: iced::border::rounded(999),
+            ..Default::default()
+        }
+    });
+    let b = button(
+        row![ponto, icone(h, 15.5, cor)]
+            .spacing(6)
+            .align_y(Alignment::Center),
+    )
+    .padding([6, 10])
+    .style(tema::botao_canal_vivo(cor))
+    .on_press(msg);
+    tooltip(
+        b,
+        container(text(dica).size(12.5))
+            .padding([4, 8])
+            .style(tema::dica),
+        tooltip::Position::Top,
+    )
+    .gap(6)
+    .into()
+}
+
+/// Barra inferior flutuante em ilhas coesas: [Tela] [Câmera] [Amigos] [Reações].
 fn dock_inferior<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
     let pode = s.pode_transmitir() && s.con == Conexao::NaSala;
     let tx = &app.cfg.transmissao;
-    let divisoria = || container(space().width(1).height(20)).style(tema::linha);
 
-    // Grupo 1: Sua tela (ligar/parar + ocultar/mostrar prévia + trocar janela + volume)
-    let mut grupo_tela = row![pilula_acao(
-        &icones::TELA,
-        if s.eu.tela.no_ar() {
-            "Parar tela"
-        } else if matches!(s.eu.tela.estado, EstadoEu::Abrindo(_)) {
-            "Cancelar"
-        } else {
-            "Tela"
-        },
-        s.eu.tela.ativo(),
-        tema::ERRO,
-        (pode || s.eu.tela.ativo()).then_some(Message::AlternarCompartilhar(Fonte::Tela)),
-    )]
-    .spacing(5)
-    .align_y(Alignment::Center);
-
-    if s.eu.tela.no_ar() {
+    // Ilha 1: Tela (no ar → cápsula azul com controle de parar, olho, trocar e volume;
+    // fora do ar → pílula limpa com o nome inteiro).
+    let ilha_tela: El = if s.eu.tela.no_ar() {
         let vendo_tela = s.motor.vista_propria(Fonte::Tela).is_some();
-        grupo_tela = grupo_tela
-            .push(botao_icone(
-                if vendo_tela {
-                    &icones::OLHO
-                } else {
-                    &icones::OLHO_FECHADO
-                },
-                if vendo_tela {
-                    "Ocultar sua tela"
-                } else {
-                    "Mostrar sua tela"
-                },
-                vendo_tela,
-                Message::VerPropria(Fonte::Tela, !vendo_tela),
-            ))
-            .push(botao_icone(
-                &icones::TROCAR,
-                "Trocar tela / janela sem derrubar a live",
-                false,
-                Message::TrocarTela,
-            ))
-            .push(botao_icone(
-                if tx.silenciado {
-                    &icones::MUDO
-                } else {
-                    &icones::SOM
-                },
-                if tx.silenciado {
-                    "Volume da tela (mudo)"
-                } else {
-                    "Ajustar volume da tela"
-                },
-                s.dimmer_som_aberto || tx.silenciado,
-                Message::AlternarDimmerSom,
-            ));
-    }
-
-    // Grupo 2: Sua câmera (ligar/fechar + ocultar/mostrar prévia)
-    let mut grupo_cam = row![pilula_acao(
-        &icones::CAM,
-        if s.eu.camera.no_ar() {
-            "Fechar câm"
-        } else if matches!(s.eu.camera.estado, EstadoEu::Abrindo(_)) {
-            "Cancelar"
+        let som_cor = if tx.silenciado {
+            tema::ERRO
         } else {
-            "Câmera"
-        },
-        s.eu.camera.ativo(),
-        tema::ERRO,
-        (pode || s.eu.camera.ativo()).then_some(Message::AlternarCompartilhar(Fonte::Camera)),
-    )]
-    .spacing(5)
-    .align_y(Alignment::Center);
+            tema::FOCO
+        };
+        container(
+            row![
+                botao_canal_vivo(
+                    &icones::TELA,
+                    "Transmitindo tela · clique para encerrar",
+                    tema::FOCO,
+                    Message::AlternarCompartilhar(Fonte::Tela),
+                ),
+                botao_icone_cor(
+                    if vendo_tela {
+                        &icones::OLHO
+                    } else {
+                        &icones::OLHO_FECHADO
+                    },
+                    if vendo_tela {
+                        "Ocultar prévia da tela"
+                    } else {
+                        "Mostrar prévia da tela"
+                    },
+                    vendo_tela,
+                    tema::FOCO,
+                    Message::VerPropria(Fonte::Tela, !vendo_tela),
+                ),
+                botao_icone(
+                    &icones::TROCAR,
+                    "Trocar tela / janela sem derrubar a live",
+                    false,
+                    Message::TrocarTela,
+                ),
+                botao_icone_cor(
+                    if tx.silenciado {
+                        &icones::MUDO
+                    } else {
+                        &icones::SOM
+                    },
+                    if tx.silenciado {
+                        "Som da tela (mudo) · ajustar volume"
+                    } else {
+                        "Ajustar volume da tela"
+                    },
+                    s.dimmer_som_aberto || tx.silenciado,
+                    som_cor,
+                    Message::AlternarDimmerSom,
+                ),
+            ]
+            .spacing(3)
+            .align_y(Alignment::Center),
+        )
+        .padding([3, 4])
+        .style(tema::ilha_dock(Some(tema::FOCO)))
+        .into()
+    } else {
+        pilula_acao(
+            &icones::TELA,
+            if matches!(s.eu.tela.estado, EstadoEu::Abrindo(_)) {
+                "Abrindo tela…"
+            } else {
+                "Tela"
+            },
+            s.eu.tela.ativo(),
+            tema::ALERTA,
+            (pode || s.eu.tela.ativo()).then_some(Message::AlternarCompartilhar(Fonte::Tela)),
+        )
+    };
 
-    if s.eu.camera.no_ar() {
+    // Ilha 2: Câmera (no ar → cápsula violeta com controle de fechar e olho; fora do ar → "Câmera").
+    let cor_cam = tema::CORES[4];
+    let ilha_cam: El = if s.eu.camera.no_ar() {
         let vendo_cam = s.motor.vista_propria(Fonte::Camera).is_some();
-        grupo_cam = grupo_cam.push(botao_icone(
-            if vendo_cam {
-                &icones::OLHO
+        container(
+            row![
+                botao_canal_vivo(
+                    &icones::CAM,
+                    "Câmera ativa · clique para fechar",
+                    cor_cam,
+                    Message::AlternarCompartilhar(Fonte::Camera),
+                ),
+                botao_icone_cor(
+                    if vendo_cam {
+                        &icones::OLHO
+                    } else {
+                        &icones::OLHO_FECHADO
+                    },
+                    if vendo_cam {
+                        "Ocultar sua câmera"
+                    } else {
+                        "Mostrar sua câmera"
+                    },
+                    vendo_cam,
+                    cor_cam,
+                    Message::VerPropria(Fonte::Camera, !vendo_cam),
+                ),
+            ]
+            .spacing(3)
+            .align_y(Alignment::Center),
+        )
+        .padding([3, 4])
+        .style(tema::ilha_dock(Some(cor_cam)))
+        .into()
+    } else {
+        pilula_acao(
+            &icones::CAM,
+            if matches!(s.eu.camera.estado, EstadoEu::Abrindo(_)) {
+                "Abrindo câmera…"
             } else {
-                &icones::OLHO_FECHADO
+                "Câmera"
             },
-            if vendo_cam {
-                "Ocultar sua câmera"
-            } else {
-                "Mostrar sua câmera"
-            },
-            vendo_cam,
-            Message::VerPropria(Fonte::Camera, !vendo_cam),
-        ));
-    }
+            s.eu.camera.ativo(),
+            tema::ALERTA,
+            (pode || s.eu.camera.ativo()).then_some(Message::AlternarCompartilhar(Fonte::Camera)),
+        )
+    };
 
-    let mut r = row![grupo_tela, divisoria(), grupo_cam]
-        .spacing(10)
+    let mut r = row![ilha_tela, ilha_cam]
+        .spacing(8)
         .align_y(Alignment::Center);
 
-    // Grupo 3: Transmissões ao vivo dos outros (1 clique abre/fecha)
+    // Ilha 3: Transmissões ao vivo dos amigos (1 clique abre/fecha)
     let outras: Vec<_> = s.outras().collect();
     if !outras.is_empty() {
-        let mut grupo_outros = row![].spacing(6).align_y(Alignment::Center);
+        let mut grupo_outros = row![].spacing(4).align_y(Alignment::Center);
         for (emissor, t) in outras {
             let cor = tema::cor_de(&s.dono(*emissor).to_string());
             let vendo = s.assistindo(*emissor);
@@ -1856,10 +2064,14 @@ fn dock_inferior<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
                 }),
             ));
         }
-        r = r.push(divisoria()).push(grupo_outros);
+        r = r.push(
+            container(grupo_outros)
+                .padding([3, 4])
+                .style(tema::ilha_dock(None)),
+        );
     }
 
-    // Grupo 4: Reações rápidas
+    // Ilha 4: Reações rápidas (ícones exclusivos nas 5 cores do espectro)
     if s.con == Conexao::NaSala {
         let alvo_reacao = match s.destaque {
             Some(AlvoTile::Remoto(e)) => Some(e),
@@ -1871,23 +2083,34 @@ fn dock_inferior<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
                 .map(|t| t.emissor)
                 .or(s.eu.tela.meu_emissor),
         };
-        r = r.push(divisoria()).push(botoes_reacao(alvo_reacao));
+        r = r.push(
+            container(botoes_reacao(alvo_reacao))
+                .padding([3, 6])
+                .style(tema::ilha_dock(None)),
+        );
     }
 
     container(r)
-        .padding([7, 14])
+        .padding([5, 8])
         .style(tema::barra_flutuante)
         .into()
 }
 
-/// Cinco botões compactos de reação nas cores da aurora (atalhos 1..5).
+/// Cinco botões compactos de reação com ícones próprios nas cores da aurora (atalhos 1..5).
 fn botoes_reacao(alvo: Option<motor::PeerId>) -> El<'static> {
-    let mut r = row![].spacing(4).align_y(Alignment::Center);
+    let icones_reacao = [
+        &*icones::FOGO,
+        &*icones::FAISCA,
+        &*icones::CHECK,
+        &*icones::RAIO,
+        &*icones::CORACAO,
+    ];
+    let mut r = row![].spacing(2).align_y(Alignment::Center);
     for tipo in 0u8..5 {
         let (nome, cor) = sala::estilo_reacao(tipo);
-        let b = button(icone(&icones::FAISCA, 13.0, cor))
-            .padding(5)
-            .style(tema::botao_icone(false))
+        let b = button(icone(icones_reacao[tipo as usize], 14.5, cor))
+            .padding(6)
+            .style(tema::botao_icone_cor(false, cor))
             .on_press(Message::EnviarReacao(alvo, tipo));
         r = r.push(
             tooltip(
@@ -1897,7 +2120,7 @@ fn botoes_reacao(alvo: Option<motor::PeerId>) -> El<'static> {
                     .style(tema::dica),
                 tooltip::Position::Top,
             )
-            .gap(5),
+            .gap(6),
         );
     }
     r.into()

@@ -240,13 +240,43 @@ pub fn dica(_: &Theme) -> container::Style {
 /// Barra flutuante (dock inferior e pílulas sobre o palco).
 pub fn barra_flutuante(_: &Theme) -> container::Style {
     container::Style {
-        background: Some(alfa(CEU, 0.90).into()),
+        background: Some(alfa(CHAO, 0.92).into()),
         text_color: Some(GEADA),
-        border: border::rounded(999.0).color(LINHA).width(1.0),
+        border: border::rounded(999.0).color(alfa(BORDA_HOVER, 0.85)).width(1.0),
         shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.42),
-            offset: Vector::new(0.0, 8.0),
-            blur_radius: 26.0,
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.50),
+            offset: Vector::new(0.0, 10.0),
+            blur_radius: 28.0,
+        },
+        ..Default::default()
+    }
+}
+
+/// Mini-ilha agrupadora dentro da dock inferior (ex.: Tela + olho + trocar + som).
+pub fn ilha_dock(cor: Option<Color>) -> impl Fn(&Theme) -> container::Style {
+    move |_| {
+        let (fundo, borda) = match cor {
+            Some(c) => (misturar(SUP, c, 0.08), alfa(c, 0.38)),
+            None => (alfa(SUP, 0.72), alfa(LINHA, 0.85)),
+        };
+        container::Style {
+            background: Some(fundo.into()),
+            text_color: Some(GEADA),
+            border: border::rounded(999.0).color(borda).width(1.0),
+            ..Default::default()
+        }
+    }
+}
+
+/// Moldura externa sutil da janela sem barra do SO (CSD).
+pub fn moldura_janela(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(CEU.into()),
+        text_color: Some(GEADA),
+        border: Border {
+            color: alfa(BORDA_HOVER, 0.75),
+            width: 1.0,
+            radius: 0.0.into(),
         },
         ..Default::default()
     }
@@ -383,18 +413,64 @@ pub fn botao_parar(_: &Theme, status: button::Status) -> button::Style {
     }
 }
 
-/// Botão de ícone (barra do tile, linha da pessoa).
-pub fn botao_icone(ativo: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+/// Botão de ícone com cor de destaque personalizada.
+pub fn botao_icone_cor(ativo: bool, cor: Color) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let fundo = match status {
-            button::Status::Hovered | button::Status::Pressed => Some(alfa(GEADA, 0.12).into()),
-            _ if ativo => Some(alfa(FOCO, 0.16).into()),
+            button::Status::Hovered | button::Status::Pressed => {
+                Some(if ativo { alfa(cor, 0.28) } else { alfa(GEADA, 0.12) }.into())
+            }
+            _ if ativo => Some(alfa(cor, 0.18).into()),
             _ => None,
         };
         button::Style {
             background: fundo,
-            text_color: if ativo { FOCO } else { GEADA },
-            border: border::rounded(8.0),
+            text_color: if ativo { cor } else { GEADA },
+            border: border::rounded(999.0),
+            shadow: Shadow::default(),
+            snap: true,
+        }
+    }
+}
+
+/// Botão principal de um canal no ar dentro da ilha da dock: aceso na cor do canal
+/// e vira vermelho-coral suave no hover (indica encerrar ao clicar).
+pub fn botao_canal_vivo(cor: Color) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let c = if hover { ERRO } else { cor };
+        button::Style {
+            background: Some(alfa(c, if hover { 0.28 } else { 0.20 }).into()),
+            text_color: c,
+            border: border::rounded(999.0)
+                .color(alfa(c, if hover { 0.85 } else { 0.55 }))
+                .width(1.0),
+            shadow: Shadow::default(),
+            snap: true,
+        }
+    }
+}
+
+/// Botões minimalistas de controle da janela (minimizar, maximizar, fechar).
+pub fn botao_janela(perigo: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let fundo = if hover {
+            Some(
+                if perigo {
+                    alfa(ERRO, 0.24)
+                } else {
+                    alfa(GEADA, 0.12)
+                }
+                .into(),
+            )
+        } else {
+            None
+        };
+        button::Style {
+            background: fundo,
+            text_color: if hover && perigo { ERRO } else { APAGADO },
+            border: border::rounded(7.0),
             shadow: Shadow::default(),
             snap: true,
         }

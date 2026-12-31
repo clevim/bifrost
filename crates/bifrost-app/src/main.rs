@@ -231,6 +231,12 @@ pub enum Message {
     MolduraJanela(window::Id),
     /// Arrastar janela destacada sem moldura.
     ArrastarJanela(window::Id),
+    /// Redimensionar janela sem decorações do SO pelas bordas/cantos.
+    RedimensionarJanela(window::Id, window::Direction),
+    /// Controles da barra de título integrada (CSD).
+    MinimizarJanela(window::Id),
+    MaximizarJanela(window::Id),
+    FecharJanela(window::Id),
     /// Tela cheia de uma janela destacada.
     TelaCheiaJanela(window::Id),
     Volume(motor::PeerId, f32),
@@ -276,6 +282,7 @@ impl App {
             size: Size::new(1280.0, 800.0),
             min_size: Some(Size::new(760.0, 520.0)),
             icon: icone_da_janela(),
+            decorations: false,
             // Deve corresponder ao StartupWMClass/ícone do arquivo .desktop para que
             // Wayland e X11 agrupem a janela com o ícone correto na barra de tarefas.
             #[cfg(target_os = "linux")]
@@ -668,6 +675,17 @@ impl App {
                         self.avisar(format!("Não deu para atualizar: {e}"));
                         Task::none()
                     }
+                }
+            }
+            Message::ArrastarJanela(wid) => window::drag(wid),
+            Message::RedimensionarJanela(wid, dir) => window::drag_resize(wid, dir),
+            Message::MinimizarJanela(wid) => window::minimize(wid, true),
+            Message::MaximizarJanela(wid) => window::toggle_maximize(wid),
+            Message::FecharJanela(wid) => {
+                if wid == self.janela {
+                    self.fechar_tudo()
+                } else {
+                    self.acoplar_janela(wid)
                 }
             }
             Message::Esc => {
@@ -1597,6 +1615,7 @@ impl App {
                     size,
                     min_size: Some(Size::new(300.0, 180.0)),
                     icon: icone_da_janela(),
+                    decorations: false,
                     transparent: true,
                     #[cfg(target_os = "linux")]
                     platform_specific: window::settings::PlatformSpecific {
@@ -1614,7 +1633,7 @@ impl App {
                         cheia: false,
                         minimizada: false,
                         opacidade: 1.0,
-                        moldura_limpa: false,
+                        moldura_limpa: true,
                     },
                 );
                 if s.destaque == Some(alvo) {
@@ -1667,7 +1686,6 @@ impl App {
                     Task::none()
                 }
             }
-            Message::ArrastarJanela(wid) => window::drag(wid),
             Message::TelaCheiaJanela(wid) => {
                 if let Some(j) = s.soltas.get_mut(&wid) {
                     j.cheia = !j.cheia;
