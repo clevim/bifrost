@@ -34,6 +34,54 @@ pub struct Painel {
     quadro: Mutex<Option<Arc<QuadroTela>>>,
     geracao: AtomicU64,
     primeiro: Mutex<Option<Instant>>,
+    ritmo: Mutex<Ritmo>,
+}
+
+/// Quando os quadros chegam: o último e o intervalo médio (para o widget acordar perto
+/// da hora do próximo, em vez de redesenhar a janela no ritmo do monitor).
+#[derive(Debug, Default, Clone, Copy)]
+struct Ritmo {
+    ultimo: Option<Instant>,
+    /// Segundos entre quadros (média móvel).
+    intervalo: f32,
+}
+
+impl Ritmo {
+    fn chegou(&mut self, agora: Instant) {
+        if let Some(u) = self.ultimo {
+            let d = agora.saturating_duration_since(u).as_secs_f32().clamp(1.0 / 240.0, 0.5);
+            self.intervalo = if self.intervalo <= 0.0 {
+                d
+            } else {
+                self.intervalo * 0.85 + d * 0.15
+            };
+        }
+        self.ultimo = Some(agora);
+    }
+
+    /// Quando olhar de novo se há quadro novo.
+    fn proxima_olhada(&self, agora: Instant) -> Instant {
+        use std::time::Duration;
+        let intervalo = if self.intervalo > 0.0 {
+            self.intervalo.clamp(1.0 / 120.0, 0.1)
+        } else {
+            1.0 / 30.0
+        };
+        let Some(u) = self.ultimo else {
+            return agora + Duration::from_millis(50);
+        };
+        let previsto = u + Duration::from_secs_f32(intervalo);
+        if previsto > agora + Duration::from_millis(1) {
+            return previsto;
+        }
+        // atrasado: olha mais vezes por um tempo; parado (tela estática, conexão
+        // presa), olha devagar
+        if agora.saturating_duration_since(u).as_secs_f32() > 3.0 * intervalo {
+            agora + Duration::from_millis(50)
+        } else {
+            agora + Duration::from_secs_f32((intervalo / 4.0).max(0.002))
+        }
+    }
 }
 
 static PROXIMO_ID: AtomicU64 = AtomicU64::new(1);
@@ -51,8 +99,12 @@ impl Painel {
         if let Ok(mut s) = self.quadro.lock() {
             *s = Some(Arc::new(q));
         }
+        let agora = Instant::now();
         if let Ok(mut p) = self.primeiro.lock() {
-            p.get_or_insert_with(Instant::now);
+            p.get_or_insert(agora);
+        }
+        if let Ok(mut r) = self.ritmo.lock() {
+            r.chegou(agora);
         }
         self.geracao.fetch_add(1, Ordering::Release);
     }
@@ -63,6 +115,14 @@ impl Painel {
 
     pub fn primeiro_quadro(&self) -> Option<Instant> {
         self.primeiro.lock().ok().and_then(|p| *p)
+    }
+
+    /// Largura e altura do quadro mais novo.
+    pub fn tamanho(&self) -> Option<(u32, u32)> {
+        self.quadro
+            .lock()
+            .ok()
+            .and_then(|q| q.as_ref().map(|q| (q.largura, q.altura)))
     }
 
     fn atual(&self) -> Option<Arc<QuadroTela>> {
@@ -84,12 +144,15 @@ pub struct Tela {
 #[derive(Debug)]
 pub struct Estado {
     id: u64,
+    /// A geração do último quadro que este widget mandou desenhar.
+    visto: u64,
 }
 
 impl Default for Estado {
     fn default() -> Self {
         Self {
             id: PROXIMO_ID.fetch_add(1, Ordering::Relaxed),
+            visto: u64::MAX,
         }
     }
 }
@@ -100,17 +163,29 @@ impl<M> shader::Program<M> for Tela {
 
     fn update(
         &self,
-        _estado: &mut Estado,
+        estado: &mut Estado,
         evento: &Event,
         _limites: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Option<Action<M>> {
-        // Vídeo vivo: redesenha no ritmo da tela; o upload só acontece com quadro novo.
-        matches!(
-            evento,
-            Event::Window(iced::window::Event::RedrawRequested(_))
-        )
-        .then(Action::request_redraw)
+        let Event::Window(iced::window::Event::RedrawRequested(agora)) = evento else {
+            return None;
+        };
+        // Durante a entrada (escala, opacidade, desfoque), todo quadro da tela.
+        let animando = !self.reduzir
+            && (movimento::decorrido(self.criado, *agora) < 0.4
+                || self
+                    .painel
+                    .primeiro_quadro()
+                    .is_some_and(|t| movimento::decorrido(t, *agora) < 0.85));
+        estado.visto = self.painel.geracao();
+        if animando {
+            return Some(Action::request_redraw());
+        }
+        // Depois, só perto de quando o próximo quadro deve chegar: a janela não
+        // redesenha no ritmo do monitor (144 Hz) por causa de um vídeo de 30 fps.
+        let ritmo = self.painel.ritmo.lock().map(|r| *r).unwrap_or_default();
+        Some(Action::request_redraw_at(ritmo.proxima_olhada(*agora)))
     }
 
     fn draw(&self, estado: &Estado, _cursor: mouse::Cursor, _limites: Rectangle) -> Primitivo {
@@ -152,6 +227,9 @@ pub struct Primitivo {
 struct Uniforme {
     /// x = opacidade, y/z = raio do desfoque em uv, w = espelhar.
     params: [f32; 4],
+    /// O pedaço da imagem que cabe na área visível (u0, v0, u1, v1): o viewport do wgpu
+    /// não pode sair da janela, então o que sai é cortado aqui, não esticado.
+    recorte: [f32; 4],
 }
 
 struct Entrada {
@@ -163,8 +241,12 @@ struct Entrada {
     /// Retângulo de destino (pixels físicos), já com a proporção mantida.
     destino: [f32; 4],
     visivel: bool,
-    usado: bool,
+    /// Último `prepare` que usou esta entrada.
+    usado: Instant,
 }
+
+/// Quanto tempo uma textura sem uso fica guardada antes de ser liberada.
+const SEM_USO: std::time::Duration = std::time::Duration::from_secs(2);
 
 pub struct Pipeline {
     pipeline: wgpu::RenderPipeline,
@@ -172,6 +254,49 @@ pub struct Pipeline {
     amostrador: wgpu::Sampler,
     formato_textura: wgpu::TextureFormat,
     entradas: HashMap<u64, Entrada>,
+    contagem: Option<Contagem>,
+}
+
+/// `BIFROST_QUADROS=1`: desenhos por segundo (somando as janelas) e quanto de imagem
+/// sobe para a GPU, no log a cada 2 s. Mostra que cada quadro decodificado sobe uma vez
+/// só, com uma janela destacada ou não.
+struct Contagem {
+    desde: Instant,
+    desenhos: u32,
+    envios: u32,
+    bytes: u64,
+}
+
+impl Contagem {
+    fn talvez() -> Option<Self> {
+        let ligado = std::env::var("BIFROST_QUADROS").is_ok_and(|v| !v.is_empty() && v != "0");
+        ligado.then(|| Contagem {
+            desde: Instant::now(),
+            desenhos: 0,
+            envios: 0,
+            bytes: 0,
+        })
+    }
+
+    fn desenho(&mut self, texturas: usize) {
+        self.desenhos += 1;
+        let s = self.desde.elapsed().as_secs_f32();
+        if s >= 2.0 {
+            log::info!(
+                "vídeo: {:.1} desenhos/s (todas as janelas), {:.1} quadros subidos/s, {:.1} MB/s, {} texturas",
+                self.desenhos as f32 / s,
+                self.envios as f32 / s,
+                self.bytes as f32 / s / 1e6,
+                texturas
+            );
+            *self = Contagem {
+                desde: Instant::now(),
+                desenhos: 0,
+                envios: 0,
+                bytes: 0,
+            };
+        }
+    }
 }
 
 impl shader::Pipeline for Pipeline {
@@ -265,12 +390,23 @@ impl shader::Pipeline for Pipeline {
             amostrador,
             formato_textura,
             entradas: HashMap::new(),
+            contagem: Contagem::talvez(),
         }
     }
 
     fn trim(&mut self) {
-        // Tiles que sumiram liberam a textura.
-        self.entradas.retain(|_, e| std::mem::take(&mut e.usado));
+        // Tiles que sumiram liberam a textura. Por idade, não por "usado desde o último
+        // trim": o iced_wgpu tem um armazenamento de primitivos só para todas as janelas e
+        // chama `trim` depois de desenhar CADA uma; contar por trim apagaria a textura da
+        // janela destacada a cada quadro da principal (e vice-versa), e cada quadro
+        // recriaria a textura e subiria a imagem de novo.
+        let agora = Instant::now();
+        self.entradas
+            .retain(|_, e| agora.saturating_duration_since(e.usado) < SEM_USO);
+        let n = self.entradas.len();
+        if let Some(c) = &mut self.contagem {
+            c.desenho(n);
+        }
     }
 }
 
@@ -287,7 +423,7 @@ impl shader::Primitive for Primitivo {
     ) {
         let Some(q) = &self.quadro else {
             if let Some(e) = p.entradas.get_mut(&self.id) {
-                e.usado = true;
+                e.usado = Instant::now();
                 e.visivel = false;
             }
             return;
@@ -346,16 +482,20 @@ impl shader::Primitive for Primitivo {
                     geracao: u64::MAX,
                     destino: [0.0; 4],
                     visivel: false,
-                    usado: true,
+                    usado: Instant::now(),
                 },
             );
         }
         let Some(e) = p.entradas.get_mut(&self.id) else {
             return;
         };
-        e.usado = true;
+        e.usado = Instant::now();
         if e.geracao != self.geracao {
             e.geracao = self.geracao;
+            if let Some(c) = &mut p.contagem {
+                c.envios += 1;
+                c.bytes += u64::from(q.largura * q.altura * 4);
+            }
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &e.textura,
@@ -390,8 +530,15 @@ impl shader::Primitive for Primitivo {
         h *= self.escala;
         let x = limites.x * s + (bw - w) / 2.0;
         let y = limites.y * s + (bh - h) / 2.0;
-        e.destino = [x, y, w, h];
-        e.visivel = w >= 1.0 && h >= 1.0 && self.opacidade > 0.001;
+        // a parte visível: dentro do widget e dentro da janela
+        let alvo = viewport.physical_size();
+        let x0 = x.max(limites.x * s).max(0.0);
+        let y0 = y.max(limites.y * s).max(0.0);
+        let x1 = (x + w).min(limites.x * s + bw).min(alvo.width as f32);
+        let y1 = (y + h).min(limites.y * s + bh).min(alvo.height as f32);
+        e.destino = [x0, y0, x1 - x0, y1 - y0];
+        e.visivel = w >= 1.0 && h >= 1.0 && x1 - x0 >= 1.0 && y1 - y0 >= 1.0
+            && self.opacidade > 0.001;
         let u = Uniforme {
             params: [
                 self.opacidade.clamp(0.0, 1.0),
@@ -399,51 +546,63 @@ impl shader::Primitive for Primitivo {
                 self.desfoque / h.max(1.0),
                 if self.espelhar { 1.0 } else { 0.0 },
             ],
+            recorte: [
+                (x0 - x) / w.max(1.0),
+                (y0 - y) / h.max(1.0),
+                (x1 - x) / w.max(1.0),
+                (y1 - y) / h.max(1.0),
+            ],
         };
         queue.write_buffer(&e.uniforme, 0, bytemuck::bytes_of(&u));
     }
 
-    fn render(
-        &self,
-        p: &Pipeline,
-        encoder: &mut wgpu::CommandEncoder,
-        alvo: &wgpu::TextureView,
-        recorte: &Rectangle<u32>,
-    ) {
+    // Desenha dentro do passe de render do próprio iced (`draw`), sem abrir outro: um
+    // passe a mais por tile custava, em cada quadro, terminar o passe do iced, abrir o
+    // nosso e abrir de novo o dele (no lavapipe, cada passe relê e regrava a janela
+    // inteira).
+    fn draw(&self, p: &Pipeline, passe: &mut wgpu::RenderPass<'_>) -> bool {
         let Some(e) = p.entradas.get(&self.id) else {
-            return;
+            return true;
         };
-        if !e.visivel || recorte.width == 0 || recorte.height == 0 {
-            return;
+        if !e.visivel {
+            return true;
         }
-        // O retângulo de destino recortado pelos limites visíveis do widget.
         let [x, y, w, h] = e.destino;
-        let x0 = x.max(recorte.x as f32).floor();
-        let y0 = y.max(recorte.y as f32).floor();
-        let x1 = (x + w).min((recorte.x + recorte.width) as f32).ceil();
-        let y1 = (y + h).min((recorte.y + recorte.height) as f32).ceil();
-        if x1 <= x0 || y1 <= y0 {
-            return;
-        }
-        let mut passe = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("bifrost tile"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: alvo,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
         passe.set_viewport(x, y, w, h, 0.0, 1.0);
-        passe.set_scissor_rect(x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32);
         passe.set_pipeline(&p.pipeline);
         passe.set_bind_group(0, &e.grupo, &[]);
         passe.draw(0..4, 0..1);
+        true
+    }
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn acorda_perto_do_proximo_quadro() {
+        let t0 = Instant::now();
+        let mut r = Ritmo::default();
+        // 30 fps
+        for i in 0..20 {
+            r.chegou(t0 + Duration::from_millis(33 * i));
+        }
+        let ultimo = t0 + Duration::from_millis(33 * 19);
+        assert!((r.intervalo - 0.033).abs() < 0.003, "{}", r.intervalo);
+        // logo depois de um quadro: dorme até perto do próximo (não redesenha no ritmo do
+        // monitor)
+        let p = r.proxima_olhada(ultimo + Duration::from_millis(2));
+        let espera = p.saturating_duration_since(ultimo).as_secs_f32();
+        assert!((0.028..0.04).contains(&espera), "{espera}");
+        // atrasado: olha a cada ~8 ms
+        let agora = ultimo + Duration::from_millis(40);
+        let d = r.proxima_olhada(agora).saturating_duration_since(agora).as_secs_f32();
+        assert!((0.005..0.012).contains(&d), "{d}");
+        // parado (tela estática): olha devagar, 20 vezes por segundo
+        let agora = ultimo + Duration::from_millis(500);
+        let d = r.proxima_olhada(agora).saturating_duration_since(agora).as_secs_f32();
+        assert!((d - 0.05).abs() < 0.001, "{d}");
     }
 }

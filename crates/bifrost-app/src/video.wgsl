@@ -3,6 +3,8 @@
 struct Uniforme {
     // x = opacidade, y/z = raio do desfoque em uv, w = espelhar (1 = sim)
     params: vec4<f32>,
+    // pedaço visível da imagem (u0, v0, u1, v1)
+    recorte: vec4<f32>,
 };
 
 @group(0) @binding(0) var textura: texture_2d<f32>;
@@ -25,7 +27,7 @@ fn vs(@builtin(vertex_index) i: u32) -> Saida {
     let c = cantos[i];
     var s: Saida;
     s.pos = vec4<f32>(c, 0.0, 1.0);
-    var uv = vec2<f32>((c.x + 1.0) * 0.5, (1.0 - c.y) * 0.5);
+    var uv = mix(u.recorte.xy, u.recorte.zw, vec2<f32>((c.x + 1.0) * 0.5, (1.0 - c.y) * 0.5));
     if (u.params.w > 0.5) {
         uv.x = 1.0 - uv.x;
     }
