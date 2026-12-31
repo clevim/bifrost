@@ -78,7 +78,22 @@ pub fn rotas<S: Clone + Send + Sync + 'static>() -> Router<S> {
     Router::new()
         .route("/", get(pagina))
         .route("/sala/{sala}", get(pagina_sala))
+        .route("/baixar", get(baixar))
         .route("/web/{arquivo}", get(arquivo))
+}
+
+async fn baixar() -> Response {
+    (
+        StatusCode::FOUND,
+        [
+            (
+                header::LOCATION,
+                "https://github.com/clevim/bifrost/releases/latest",
+            ),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+    )
+        .into_response()
 }
 
 fn etags() -> &'static [String] {

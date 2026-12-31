@@ -7,11 +7,13 @@
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod atualizar;
 mod config;
 mod convite;
 mod enfeites;
 mod grafo;
 mod icones;
+mod instancia;
 mod logo;
 mod motor;
 mod movimento;
@@ -61,7 +63,13 @@ fn main() -> iced::Result {
     )
     .init();
     sistema::instalar_atalho();
-    iced::daemon(App::novo, App::update, App::view)
+    let link_inicial = std::env::args()
+        .skip(1)
+        .find(|a| !a.starts_with('-') && !a.trim().is_empty());
+    let Some(rx_links) = instancia::iniciar(link_inicial) else {
+        return Ok(());
+    };
+    iced::daemon(move || App::novo(rx_links.clone()), App::update, App::view)
         .title(App::titulo)
         .theme(|_: &App, _| tema::tema())
         .subscription(App::subscription)
@@ -124,6 +132,10 @@ pub struct App {
     pub desenhou: bool,
     /// Última vez que o mouse andou sobre uma tela cheia.
     pub mexeu: Instant,
+    /// Nova versão encontrada no GitHub Releases.
+    pub atualizacao: Option<atualizar::Atualizacao>,
+    /// Download/instalação da atualização em andamento.
+    pub atualizando: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -136,6 +148,14 @@ pub enum Message {
     MenosMovimento(bool),
     Esc,
     FecharAviso,
+    /// Link externo (`bifrost://...` ou `https://...`) vindo do SO ou de outra execução.
+    LinkExterno(String),
+    /// Resultado da checagem de nova versão no GitHub Releases.
+    AtualizacaoDisponivel(Option<atualizar::Atualizacao>),
+    /// Pessoa clicou para baixar e aplicar a atualização.
+    AtualizarApp,
+    /// Resultado da aplicação da atualização (`Ok(true)` = relançado, encerrar agora).
+    AtualizacaoResultado(Result<bool, String>),
     // entrada
     Servidor(String),
     Nome(String),
@@ -154,12 +174,17 @@ pub enum Message {
     /// O limite de espera para fechar o app passou.
     FecharJa,
     Compartilhar(Fonte),
+    TrocarTela,
     PararCompartilhar(Fonte),
     AlternarCompartilhar(Fonte),
     Telas(Result<Vec<motor::OpcaoTela>, String>),
     Miniatura(motor::AlvoTela, Option<iced::widget::image::Handle>),
     EscolherTela(motor::AlvoTela),
     FecharTelas,
+    /// Apontar um ponto na tela (`emissor`, `x`, `y` em `0..=1`) com partículas.
+    PingTela(motor::PeerId, f32, f32),
+    /// Enviar reação (0..=4) na sala ou para uma transmissão.
+    EnviarReacao(Option<motor::PeerId>, u8),
     /// Ver ou esconder o seu tile (sua tela / sua câmera).
     VerPropria(Fonte, bool),
     AlternarPropria(Fonte),
@@ -187,6 +212,12 @@ pub enum Message {
     Acoplar(window::Id),
     /// Fixar janela destacada sempre no topo (PiP).
     FixarJanela(window::Id),
+    /// Alternar opacidade da janela destacada (PiP semi-transparente).
+    OpacidadeJanela(window::Id),
+    /// Moldura limpa na janela destacada (sem barra do SO).
+    MolduraJanela(window::Id),
+    /// Arrastar janela destacada sem moldura.
+    ArrastarJanela(window::Id),
     /// Tela cheia de uma janela destacada.
     TelaCheiaJanela(window::Id),
     Volume(motor::PeerId, f32),
@@ -194,6 +225,8 @@ pub enum Message {
     Solo(motor::PeerId),
     Convidar,
     LinkCopiado,
+    ConvidarEmissor,
+    LinkEmissorCopiado,
     TrocarSala,
     EditarNome,
     NomeEditado(String),
@@ -215,7 +248,7 @@ impl From<grafo::Acao> for Message {
 }
 
 impl App {
-    fn novo() -> (Self, Task<Message>) {
+    fn novo(rx_links: flume::Receiver<String>) -> (Self, Task<Message>) {
         let cfg = Config::carregar();
         let agora = Instant::now();
         let entrada = Entrada {
@@ -256,6 +289,8 @@ impl App {
             aviso: None,
             desenhou: false,
             mexeu: agora,
+            atualizacao: None,
+            atualizando: false,
         };
         let sistema = Task::perform(
             async {
@@ -265,9 +300,17 @@ impl App {
             },
             Message::MenosMovimento,
         );
+        let links = Task::run(rx_links.into_stream(), Message::LinkExterno);
+        let checar_update =
+            Task::perform(atualizar::verificar(), Message::AtualizacaoDisponivel);
         (
             app,
-            Task::batch([abrir.map(Message::JanelaAberta), sistema]),
+            Task::batch([
+                abrir.map(Message::JanelaAberta),
+                sistema,
+                links,
+                checar_update,
+            ]),
         )
     }
 
@@ -344,6 +387,33 @@ impl App {
                 _ => None,
             }),
         ];
+        if let Tela::Sala(s) = &self.tela {
+            if s.editando_nome.is_none() && s.telas.is_none() && s.con == Conexao::NaSala {
+                let alvo = match s.destaque {
+                    Some(AlvoTile::Remoto(e)) => Some(e),
+                    Some(AlvoTile::Propria(Fonte::Tela)) => s.eu.tela.meu_emissor,
+                    Some(AlvoTile::Propria(Fonte::Camera)) => s.eu.camera.meu_emissor,
+                    None => s.tiles.first().map(|t| t.emissor).or(s.eu.tela.meu_emissor),
+                };
+                subs.push(keyboard::listen().filter_map(move |e| match e {
+                    keyboard::Event::KeyPressed {
+                        key: keyboard::Key::Character(c),
+                        modifiers,
+                        ..
+                    } if !modifiers.control() && !modifiers.alt() && !modifiers.logo() => {
+                        match c.as_str() {
+                            "1" => Some(Message::EnviarReacao(alvo, 0)),
+                            "2" => Some(Message::EnviarReacao(alvo, 1)),
+                            "3" => Some(Message::EnviarReacao(alvo, 2)),
+                            "4" => Some(Message::EnviarReacao(alvo, 3)),
+                            "5" => Some(Message::EnviarReacao(alvo, 4)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                }));
+            }
+        }
         if self.animando() {
             subs.push(window::frames().map(Message::Quadro));
         }
@@ -365,6 +435,8 @@ impl App {
         if let Tela::Sala(s) = &self.tela {
             if s.link_copiado
                 .is_some_and(|i| movimento::decorrido(i, self.agora) < 2.0)
+                || s.link_emissor_copiado
+                    .is_some_and(|i| movimento::decorrido(i, self.agora) < 2.0)
             {
                 subs.push(iced::time::every(Duration::from_millis(250)).map(Message::Quadro));
             }
@@ -425,6 +497,17 @@ impl App {
             .is_some_and(|(_, t)| self.agora.saturating_duration_since(*t) > Duration::from_secs(8))
         {
             self.aviso = None;
+        }
+        if let Tela::Sala(s) = &mut self.tela {
+            let agora = self.agora;
+            s.pings.retain(|p| {
+                agora.saturating_duration_since(p.criado)
+                    < Duration::from_secs_f32(enfeites::DURACAO_PING_S + 0.1)
+            });
+            s.reacoes.retain(|r| {
+                agora.saturating_duration_since(r.criado)
+                    < Duration::from_secs_f32(enfeites::DURACAO_REACAO_S + 0.1)
+            });
         }
         match m {
             Message::Quadro(_) => {
@@ -496,9 +579,49 @@ impl App {
                 self.aviso = None;
                 Task::none()
             }
+            Message::LinkExterno(link) => self.abrir_link_externo(link),
+            Message::AtualizacaoDisponivel(a) => {
+                if let Some(ref info) = a {
+                    log::info!(
+                        "atualização disponível: v{} (atual v{})",
+                        info.versao,
+                        atualizar::VERSAO_ATUAL
+                    );
+                }
+                self.atualizacao = a;
+                Task::none()
+            }
+            Message::AtualizarApp => {
+                if self.atualizando {
+                    return Task::none();
+                }
+                let Some(a) = self.atualizacao.clone() else {
+                    return Task::none();
+                };
+                self.atualizando = true;
+                if a.automatica() {
+                    self.avisar(format!("Baixando Bifröst v{}…", a.versao));
+                }
+                Task::perform(atualizar::aplicar(a), Message::AtualizacaoResultado)
+            }
+            Message::AtualizacaoResultado(r) => {
+                self.atualizando = false;
+                match r {
+                    Ok(true) => self.fechar_tudo(),
+                    Ok(false) => {
+                        self.avisar("Página da nova versão aberta no navegador.");
+                        Task::none()
+                    }
+                    Err(e) => {
+                        self.avisar(format!("Não deu para atualizar: {e}"));
+                        Task::none()
+                    }
+                }
+            }
             Message::Esc => {
                 if let Tela::Sala(s) = &mut self.tela {
                     if s.telas.take().is_some() {
+                        s.trocando_tela = false;
                         return Task::none();
                     }
                     if s.cheia.take().is_some() {
@@ -630,6 +753,39 @@ impl App {
             f(e);
         }
         Task::none()
+    }
+
+    /// Recebe um link externo (`bifrost://...` ou link de sala), traz a janela para
+    /// frente e entra direto na sala se o nome já estiver configurado.
+    fn abrir_link_externo(&mut self, link: String) -> Task<Message> {
+        let mut tarefas = vec![
+            window::minimize(self.janela, false),
+            window::gain_focus(self.janela),
+        ];
+        let limpo = link.trim();
+        if limpo.is_empty() {
+            return Task::batch(tarefas);
+        }
+        if let Err(e) = convite::entender(limpo) {
+            self.avisar(format!("Link de convite inválido: {e}"));
+            return Task::batch(tarefas);
+        }
+        if let Tela::Sala(s) = &mut self.tela {
+            s.motor.enviar(Comando::Sair);
+            for (wid, _) in s.soltas.drain() {
+                tarefas.push(window::close(wid));
+            }
+            tarefas.push(window::set_mode(self.janela, window::Mode::Windowed));
+        }
+        let mut en = self.entrada_padrao();
+        en.colar = limpo.to_string();
+        self.tela = Tela::Entrada(en);
+        if !self.cfg.nome.trim().is_empty() {
+            tarefas.push(self.entrar_colado());
+        } else {
+            self.avisar("Convite pronto: escreva seu nome e clique em Entrar.");
+        }
+        Task::batch(tarefas)
     }
 
     /// Fecha tudo só depois que o motor parou as transmissões e saiu da sala.
@@ -878,6 +1034,50 @@ impl App {
             Evento::Aviso(m) => {
                 self.avisar(m);
             }
+            Evento::PingTela {
+                emissor,
+                de,
+                nome,
+                x,
+                y,
+            } => {
+                let cor = tema::cor_de(&de.to_string());
+                s.pings.push(sala::PingTela {
+                    emissor,
+                    nome,
+                    cor,
+                    x,
+                    y,
+                    criado: agora,
+                });
+                if s.pings.len() > 24 {
+                    let excesso = s.pings.len() - 24;
+                    s.pings.drain(..excesso);
+                }
+            }
+            Evento::Reacao {
+                de,
+                nome,
+                alvo,
+                tipo,
+            } => {
+                let id = s.proxima_fx;
+                s.proxima_fx += 1;
+                let (_, cor) = sala::estilo_reacao(tipo);
+                s.reacoes.push(sala::ReacaoViva {
+                    id,
+                    de,
+                    nome,
+                    cor,
+                    alvo,
+                    tipo,
+                    criado: agora,
+                });
+                if s.reacoes.len() > 32 {
+                    let excesso = s.reacoes.len() - 32;
+                    s.reacoes.drain(..excesso);
+                }
+            }
             Evento::Tile { emissor, ev } => {
                 if let Some(t) = s.tiles.iter_mut().find(|t| t.emissor == emissor) {
                     match ev {
@@ -954,6 +1154,12 @@ impl App {
             EventoTransmissao::Medidas(m) => {
                 s.eu.canal_mut(fonte).medidas = m;
             }
+            EventoTransmissao::FonteTrocada { resolucao } => {
+                s.eu.canal_mut(fonte).medidas.resolucao = resolucao;
+                if fonte == Fonte::Tela {
+                    s.ultima_troca_tela = Some(agora);
+                }
+            }
             EventoTransmissao::Som(som) => {
                 if fonte == Fonte::Tela {
                     s.eu.som = som;
@@ -1018,9 +1224,26 @@ impl App {
                 }
             }
             Message::Compartilhar(fonte) => self.iniciar_fonte(fonte),
+            Message::TrocarTela => {
+                if !s.eu.tela.no_ar() {
+                    return Task::none();
+                }
+                s.trocando_tela = true;
+                if motor::fonte_de_teste() {
+                    s.trocando_tela = false;
+                    s.motor.enviar(Comando::TrocarTela(None));
+                    Task::none()
+                } else {
+                    Task::perform(motor::listar_telas(), Message::Telas)
+                }
+            }
             // Sem lista (fora do KDE, no Linux): quem pergunta é o portal do sistema.
             Message::Telas(Ok(v)) if v.is_empty() => {
-                self.transmitir(Fonte::Tela, None);
+                if std::mem::take(&mut s.trocando_tela) {
+                    s.motor.enviar(Comando::TrocarTela(None));
+                } else {
+                    self.transmitir(Fonte::Tela, None);
+                }
                 Task::none()
             }
             Message::Telas(Ok(v)) => {
@@ -1034,6 +1257,7 @@ impl App {
                 fotos
             }
             Message::Telas(Err(e)) => {
+                s.trocando_tela = false;
                 self.avisar(&e);
                 Task::none()
             }
@@ -1045,11 +1269,24 @@ impl App {
             }
             Message::EscolherTela(alvo) => {
                 s.telas = None;
-                self.transmitir(Fonte::Tela, Some(alvo));
+                if std::mem::take(&mut s.trocando_tela) {
+                    s.motor.enviar(Comando::TrocarTela(Some(alvo)));
+                } else {
+                    self.transmitir(Fonte::Tela, Some(alvo));
+                }
                 Task::none()
             }
             Message::FecharTelas => {
                 s.telas = None;
+                s.trocando_tela = false;
+                Task::none()
+            }
+            Message::PingTela(emissor, x, y) => {
+                s.motor.enviar(Comando::PingTela { emissor, x, y });
+                Task::none()
+            }
+            Message::EnviarReacao(alvo, tipo) => {
+                s.motor.enviar(Comando::Reacao { alvo, tipo });
                 Task::none()
             }
             Message::PararCompartilhar(fonte) => {
@@ -1261,6 +1498,7 @@ impl App {
                     size,
                     min_size: Some(Size::new(300.0, 180.0)),
                     icon: icone_da_janela(),
+                    transparent: true,
                     #[cfg(target_os = "linux")]
                     platform_specific: window::settings::PlatformSpecific {
                         application_id: "bifrost".into(),
@@ -1276,6 +1514,8 @@ impl App {
                         fixa: false,
                         cheia: false,
                         minimizada: false,
+                        opacidade: 1.0,
+                        moldura_limpa: false,
                     },
                 );
                 if s.destaque == Some(alvo) {
@@ -1306,6 +1546,29 @@ impl App {
                     Task::none()
                 }
             }
+            Message::OpacidadeJanela(wid) => {
+                if let Some(j) = s.soltas.get_mut(&wid) {
+                    j.opacidade = if j.opacidade > 0.9 {
+                        0.82
+                    } else if j.opacidade > 0.7 {
+                        0.62
+                    } else if j.opacidade > 0.5 {
+                        0.45
+                    } else {
+                        1.0
+                    };
+                }
+                Task::none()
+            }
+            Message::MolduraJanela(wid) => {
+                if let Some(j) = s.soltas.get_mut(&wid) {
+                    j.moldura_limpa = !j.moldura_limpa;
+                    window::toggle_decorations(wid)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::ArrastarJanela(wid) => window::drag(wid),
             Message::TelaCheiaJanela(wid) => {
                 if let Some(j) = s.soltas.get_mut(&wid) {
                     j.cheia = !j.cheia;
@@ -1364,6 +1627,25 @@ impl App {
             }
             Message::LinkCopiado => {
                 s.link_copiado = Some(agora);
+                Task::perform(tokio::time::sleep(Duration::from_millis(2200)), |_| {
+                    Message::Quadro(Instant::now())
+                })
+            }
+            Message::ConvidarEmissor => {
+                let Some(convite) = s.destino.convite_emissor.as_deref() else {
+                    return Task::none();
+                };
+                match motor::link_espectador(&s.destino.servidor, &s.destino.sala, convite) {
+                    Ok(link) => iced::clipboard::write::<Message>(link)
+                        .chain(Task::done(Message::LinkEmissorCopiado)),
+                    Err(e) => {
+                        self.aviso = Some((e, agora));
+                        Task::none()
+                    }
+                }
+            }
+            Message::LinkEmissorCopiado => {
+                s.link_emissor_copiado = Some(agora);
                 Task::perform(tokio::time::sleep(Duration::from_millis(2200)), |_| {
                     Message::Quadro(Instant::now())
                 })

@@ -65,7 +65,7 @@ pub enum AlvoTile {
 }
 
 /// Uma janela destacada (pop-out) de uma live ou câmera.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct JanelaSolta {
     pub alvo: AlvoTile,
     /// Sempre no topo (PiP).
@@ -74,6 +74,44 @@ pub struct JanelaSolta {
     pub cheia: bool,
     /// Janela minimizada (para pausar redesenho e prévia local).
     pub minimizada: bool,
+    /// Opacidade do PiP (0.45..=1.0).
+    pub opacidade: f32,
+    /// Moldura limpa (sem barra do SO; arrastável pelo vídeo).
+    pub moldura_limpa: bool,
+}
+
+/// Ping de partículas apontado sobre uma transmissão (`x`, `y` em `0..=1`).
+#[derive(Debug, Clone)]
+pub struct PingTela {
+    pub emissor: PeerId,
+    pub nome: String,
+    pub cor: iced::Color,
+    pub x: f32,
+    pub y: f32,
+    pub criado: Instant,
+}
+
+/// Reação em partículas recebida na sala (no grafo e sobre o vídeo).
+#[derive(Debug, Clone)]
+pub struct ReacaoViva {
+    pub id: u64,
+    pub de: PeerId,
+    pub nome: String,
+    pub cor: iced::Color,
+    pub alvo: Option<PeerId>,
+    pub tipo: u8,
+    pub criado: Instant,
+}
+
+/// Nome curto e cor de cada reação (0..=4).
+pub fn estilo_reacao(tipo: u8) -> (&'static str, iced::Color) {
+    match tipo {
+        0 => ("Fogo", crate::tema::CORES[0]),
+        1 => ("Brilho", crate::tema::CORES[1]),
+        2 => ("Boa", crate::tema::CORES[2]),
+        3 => ("Raio", crate::tema::CORES[3]),
+        _ => ("Amei", crate::tema::CORES[4]),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -178,6 +216,8 @@ pub struct Sala {
     pub programas_abertos: bool,
     /// Monitores e janelas para compartilhar: com lista, o seletor está aberto.
     pub telas: Option<Vec<OpcaoTela>>,
+    /// O seletor aberto agora vai trocar a tela da transmissão em curso (em vez de abrir nova).
+    pub trocando_tela: bool,
     pub qualidades_abertas: bool,
     /// Painel flutuante de ajustes (som, qualidade, nome, trocar sala).
     pub ajustes_abertos: bool,
@@ -187,7 +227,15 @@ pub struct Sala {
     pub tira_cameras_aberta: bool,
     pub editando_nome: Option<String>,
     pub link_copiado: Option<Instant>,
+    pub link_emissor_copiado: Option<Instant>,
     pub mensagem: (String, Instant),
+    /// Pings de partículas ativos sobre vídeos.
+    pub pings: Vec<PingTela>,
+    /// Reações em partículas ativas (grafo e vídeo).
+    pub reacoes: Vec<ReacaoViva>,
+    pub proxima_fx: u64,
+    /// Última troca de tela a quente (pulsa o satélite no grafo).
+    pub ultima_troca_tela: Option<Instant>,
 }
 
 impl Sala {
@@ -219,13 +267,19 @@ impl Sala {
             programas: None,
             programas_abertos: false,
             telas: None,
+            trocando_tela: false,
             qualidades_abertas: false,
             ajustes_abertos: false,
             ver_grafo: false,
             tira_cameras_aberta: true,
             editando_nome: None,
             link_copiado: None,
+            link_emissor_copiado: None,
             mensagem: (String::new(), agora),
+            pings: Vec::new(),
+            reacoes: Vec::new(),
+            proxima_fx: 1,
+            ultima_troca_tela: None,
         }
     }
 

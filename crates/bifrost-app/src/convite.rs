@@ -58,16 +58,20 @@ pub fn entender(texto: &str) -> Result<Convite, ErroConvite> {
         return Err(ErroConvite::Vazio);
     }
     if let Some((esquema, resto)) = t.split_once("://") {
-        if esquema != "https" && esquema != "http" {
+        if esquema.eq_ignore_ascii_case("bifrost") {
+            return entender_deep_link(resto);
+        }
+        if !esquema.eq_ignore_ascii_case("https") && !esquema.eq_ignore_ascii_case("http") {
             return Err(ErroConvite::Invalido);
         }
+        let esquema = esquema.to_ascii_lowercase();
         let fim_host = resto.find(['/', '?', '#']).unwrap_or(resto.len());
         let host = &resto[..fim_host];
         if host.is_empty() {
             return Err(ErroConvite::Invalido);
         }
         let caminho = &resto[fim_host..];
-        let convite = parametro(caminho).ok_or(ErroConvite::Invalido)?;
+        let convite = parametro(caminho, "c").ok_or(ErroConvite::Invalido)?;
         let mut c = ler_convite(&convite)?;
         let sala_link = caminho
             .split(['?', '#'])
@@ -85,8 +89,69 @@ pub fn entender(texto: &str) -> Result<Convite, ErroConvite> {
     ler_convite(t)
 }
 
-/// `c=` no fragmento ou na consulta.
-fn parametro(caminho: &str) -> Option<String> {
+/// Entende links do protocolo próprio:
+/// - `bifrost://entrar?url=https%3A%2F%2Fhost%2Fsala%2Fabc%23c%3D...`
+/// - `bifrost://sala/{sala}#c={convite}` (ou `?c={convite}&s=https%3A%2F%2Fhost`)
+fn entender_deep_link(resto: &str) -> Result<Convite, ErroConvite> {
+    if let Some(url) = parametro(resto, "url") {
+        let decodificada = decodificar_url(&url);
+        // Só aceita http/https dentro de `url=` para evitar recursão.
+        if decodificada.starts_with("https://") || decodificada.starts_with("http://") {
+            return entender(&decodificada);
+        }
+        return Err(ErroConvite::Invalido);
+    }
+    let convite = parametro(resto, "c").ok_or(ErroConvite::Invalido)?;
+    let mut c = ler_convite(&decodificar_url(&convite))?;
+    let caminho = resto.split(['?', '#']).next().unwrap_or("");
+    let sala_link = caminho
+        .strip_prefix("sala/")
+        .or_else(|| caminho.strip_prefix("/sala/"))
+        .map(|s| s.trim_end_matches('/'));
+    if let Some(s) = sala_link.filter(|s| !s.is_empty()) {
+        if s != c.sala {
+            return Err(ErroConvite::OutraSala);
+        }
+    }
+    if let Some(srv) = parametro(resto, "s") {
+        let srv = decodificar_url(&srv);
+        if srv.starts_with("https://") || srv.starts_with("http://") {
+            c.base = Some(srv.trim_end_matches('/').to_string());
+        }
+    }
+    Ok(c)
+}
+
+/// Decodificação simples de percent-encoding (`%XX`).
+fn decodificar_url(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let hex = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `<chave>=` no fragmento ou na consulta.
+fn parametro(caminho: &str, chave: &str) -> Option<String> {
+    let prefixo = format!("{chave}=");
     let partes = caminho.split_once('#').map(|(_, f)| f).into_iter().chain(
         caminho
             .split_once('?')
@@ -94,7 +159,7 @@ fn parametro(caminho: &str) -> Option<String> {
     );
     for parte in partes {
         for par in parte.split('&') {
-            if let Some(v) = par.strip_prefix("c=") {
+            if let Some(v) = par.strip_prefix(&prefixo) {
                 if !v.is_empty() {
                     return Some(v.to_string());
                 }
@@ -226,6 +291,27 @@ mod testes {
             Err(ErroConvite::Invalido)
         );
         assert!(!format!("{:?}", entender(&cv).unwrap()).contains(&cv));
+    }
+
+    #[test]
+    fn deep_link_bifrost() {
+        let cv = convite("abc", "espectador");
+        let link = format!("bifrost://entrar?url=https%3A%2F%2Ffrost.clevs.dev.br%2Fsala%2Fabc%23c%3D{cv}");
+        let c = entender(&link).unwrap();
+        assert_eq!(c.base.as_deref(), Some("https://frost.clevs.dev.br"));
+        assert_eq!(c.sala, "abc");
+        assert_eq!(c.convite, cv);
+
+        let direto = format!("bifrost://sala/abc#c={cv}");
+        let c2 = entender(&direto).unwrap();
+        assert_eq!(c2.sala, "abc");
+        assert_eq!(c2.convite, cv);
+        assert_eq!(c2.base, None);
+
+        assert_eq!(
+            entender("bifrost://entrar?url=bifrost://entrar?url=x"),
+            Err(ErroConvite::Invalido)
+        );
     }
 
     #[test]

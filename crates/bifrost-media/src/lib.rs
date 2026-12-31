@@ -41,7 +41,7 @@ pub mod receptor;
 pub mod stun;
 pub mod transmissor;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub use codificador::Codificador;
 pub use envio::{ConfigEnvio, ServidorWebRtc};
@@ -83,6 +83,79 @@ pub trait ControleCodificador: Send + Sync {
     fn definir_bitrate(&self, kbps: u32);
     /// Liga ou pausa a codificação (sem espectadores conectados, economiza CPU e GPU).
     fn definir_ativo(&self, _ativo: bool) {}
+}
+
+/// Ponte de controle que permite trocar a pipeline por baixo de um [`Transmissor`]
+/// já no ar (troca de tela/janela a quente sem derrubar espectadores).
+///
+/// Lembra o último estado de `ativo` e `bitrate` e reaplica automaticamente na
+/// pipeline nova assim que [`Self::trocar`] é chamado.
+pub struct PonteCodificador {
+    estado: Mutex<EstadoPonte>,
+}
+
+struct EstadoPonte {
+    controle: Arc<dyn ControleCodificador>,
+    ativo: bool,
+    bitrate: Option<u32>,
+}
+
+impl PonteCodificador {
+    pub fn nova(controle: Arc<dyn ControleCodificador>) -> Arc<Self> {
+        Arc::new(Self {
+            estado: Mutex::new(EstadoPonte {
+                controle,
+                ativo: true,
+                bitrate: None,
+            }),
+        })
+    }
+
+    /// Troca o destino dos comandos para uma nova pipeline e reaplica bitrate/estado.
+    pub fn trocar(&self, novo: Arc<dyn ControleCodificador>) {
+        let (ativo, bitrate) = {
+            let mut st = self.estado.lock().unwrap_or_else(|e| e.into_inner());
+            st.controle = novo.clone();
+            (st.ativo, st.bitrate)
+        };
+        if let Some(kbps) = bitrate {
+            novo.definir_bitrate(kbps);
+        }
+        novo.definir_ativo(ativo);
+        if ativo {
+            novo.pedir_quadro_chave();
+        }
+    }
+}
+
+impl ControleCodificador for PonteCodificador {
+    fn pedir_quadro_chave(&self) {
+        let c = self
+            .estado
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .controle
+            .clone();
+        c.pedir_quadro_chave();
+    }
+
+    fn definir_bitrate(&self, kbps: u32) {
+        let c = {
+            let mut st = self.estado.lock().unwrap_or_else(|e| e.into_inner());
+            st.bitrate = Some(kbps);
+            st.controle.clone()
+        };
+        c.definir_bitrate(kbps);
+    }
+
+    fn definir_ativo(&self, ativo: bool) {
+        let c = {
+            let mut st = self.estado.lock().unwrap_or_else(|e| e.into_inner());
+            st.ativo = ativo;
+            st.controle.clone()
+        };
+        c.definir_ativo(ativo);
+    }
 }
 
 /// Erros da mídia.
@@ -131,4 +204,57 @@ pub fn iniciar_gst() -> Result<(), Erro> {
 /// Relógio monotônico em ns (mesma base do `bifrost-audio` e do relógio do GStreamer).
 pub fn agora_ns() -> u64 {
     bifrost_audio::agora_ns()
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    struct Espiao {
+        chaves: AtomicU32,
+        bitrate: AtomicU32,
+        ativo: AtomicBool,
+    }
+    impl Espiao {
+        fn novo() -> Arc<Self> {
+            Arc::new(Self {
+                chaves: AtomicU32::new(0),
+                bitrate: AtomicU32::new(0),
+                ativo: AtomicBool::new(true),
+            })
+        }
+    }
+    impl ControleCodificador for Espiao {
+        fn pedir_quadro_chave(&self) {
+            self.chaves.fetch_add(1, Ordering::Relaxed);
+        }
+        fn definir_bitrate(&self, kbps: u32) {
+            self.bitrate.store(kbps, Ordering::Relaxed);
+        }
+        fn definir_ativo(&self, ativo: bool) {
+            self.ativo.store(ativo, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn ponte_codificador_reaplica_estado_ao_trocar() {
+        let a = Espiao::novo();
+        let b = Espiao::novo();
+        let ponte = PonteCodificador::nova(a.clone());
+        ponte.definir_bitrate(4500);
+        ponte.definir_ativo(true);
+        assert_eq!(a.bitrate.load(Ordering::Relaxed), 4500);
+
+        ponte.trocar(b.clone());
+        assert_eq!(b.bitrate.load(Ordering::Relaxed), 4500);
+        assert!(b.ativo.load(Ordering::Relaxed));
+        assert_eq!(b.chaves.load(Ordering::Relaxed), 1);
+
+        ponte.definir_ativo(false);
+        let c = Espiao::novo();
+        ponte.trocar(c.clone());
+        assert!(!c.ativo.load(Ordering::Relaxed));
+        assert_eq!(c.chaves.load(Ordering::Relaxed), 0);
+    }
 }

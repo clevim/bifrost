@@ -67,7 +67,7 @@ use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 use crate::codificador::definir;
 use crate::envio::rtc_config;
 use crate::transmissor::endereco_host;
-use crate::{agora_ns, h264, opus, stun, Erro};
+use crate::{agora_ns, h264, opus, stun, ControleCodificador, Erro, QuadroCodificado, TipoMidia};
 
 /// Tamanho máximo de um SDP aceito.
 const SDP_MAX: usize = 32 * 1024;
@@ -560,6 +560,8 @@ pub struct Receptor {
     candidatos: flume::Receiver<String>,
     comp: Arc<Comp>,
     midia: Arc<Midia>,
+    /// Espelho dos pacotes codificados (H.264/Opus) para repassar na árvore P2P sem recodificar.
+    repasse: Arc<Mutex<Option<flume::Sender<QuadroCodificado>>>>,
     parar: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     local: SocketAddr,
@@ -590,6 +592,7 @@ impl Receptor {
             tx_ev.clone(),
         )?);
         let parar = Arc::new(AtomicBool::new(false));
+        let repasse = Arc::new(Mutex::new(None));
         let laco = Laco {
             socket,
             host,
@@ -598,6 +601,7 @@ impl Receptor {
             candidatos: tx_c,
             comp: comp.clone(),
             midia: midia.clone(),
+            repasse: repasse.clone(),
             con: None,
             stun: Stun::default(),
             sinc: Sincronia::default(),
@@ -618,6 +622,7 @@ impl Receptor {
             candidatos: rx_c,
             comp,
             midia,
+            repasse,
             parar,
             thread: Some(thread),
             local,
@@ -737,6 +742,28 @@ impl Receptor {
     pub fn endereco_host(&self) -> SocketAddr {
         self.host
     }
+
+    /// Liga ou desliga o espelho de pacotes codificados (H.264/Opus) recebidos, para
+    /// repassar a filhos na árvore P2P sem recodificar.
+    pub fn repassar(&self, destino: Option<flume::Sender<QuadroCodificado>>) {
+        *self.repasse.lock().unwrap_or_else(|e| e.into_inner()) = destino;
+    }
+
+    /// Controle para um [`crate::Transmissor`] alimentado por [`Self::repassar`]: pedidos
+    /// de quadro-chave dos filhos viram PLI para o pai/emissor.
+    pub fn controle(self: &Arc<Self>) -> Arc<dyn ControleCodificador> {
+        Arc::new(ControleReceptor(self.clone()))
+    }
+}
+
+struct ControleReceptor(Arc<Receptor>);
+
+impl ControleCodificador for ControleReceptor {
+    fn pedir_quadro_chave(&self) {
+        self.0.pedir_chave();
+    }
+
+    fn definir_bitrate(&self, _kbps: u32) {}
 }
 
 impl Drop for Receptor {
@@ -827,6 +854,7 @@ struct Laco {
     candidatos: flume::Sender<String>,
     comp: Arc<Comp>,
     midia: Arc<Midia>,
+    repasse: Arc<Mutex<Option<flume::Sender<QuadroCodificado>>>>,
     con: Option<Conexao>,
     stun: Stun,
     sinc: Sincronia,
@@ -1184,7 +1212,7 @@ impl Laco {
         } else {
             return;
         };
-        if faixa == 0 {
+        let chave = if faixa == 0 {
             let chave = h264::tipos(&d.data).contains(&h264::NAL_IDR);
             if !d.contiguous && !chave && !c.esperando_chave {
                 log::debug!("receptor: vídeo fora de sequência; esperando quadro-chave");
@@ -1196,6 +1224,31 @@ impl Laco {
                     return;
                 }
                 c.esperando_chave = false;
+            }
+            chave
+        } else {
+            true
+        };
+        // Espelho para a árvore P2P: repassa os pacotes codificados sem decodificar.
+        if let Ok(guard) = self.repasse.lock() {
+            if let Some(tx) = guard.as_ref() {
+                let tipo = match faixa {
+                    0 => TipoMidia::Video,
+                    1 => TipoMidia::Audio,
+                    _ => TipoMidia::Microfone,
+                };
+                let duracao_ns = if faixa != 0 {
+                    opus::duracao_pacote_us(&d.data).map(|us| u64::from(us) * 1000)
+                } else {
+                    None
+                };
+                let _ = tx.try_send(QuadroCodificado {
+                    tipo,
+                    dados: Arc::<[u8]>::from(&d.data[..]),
+                    pts_ns: captura.max(0) as u64,
+                    duracao_ns,
+                    chave,
+                });
             }
         }
         let reproducao = self.sinc.reproducao(captura, chegada);

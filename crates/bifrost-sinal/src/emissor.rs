@@ -342,10 +342,12 @@ async fn sessao(
                         log::warn!("emissor: servidor avisou: {motivo}");
                         avisar(tx, EventoEmissor::Aviso { motivo });
                     }
-                    // Outras transmissões da mesma sala: não mexem neste emissor.
+                    // Outras transmissões da mesma sala e interações da UI: não mexem neste emissor.
                     DoServidor::NoAr { .. }
                     | DoServidor::ForaDoAr { .. }
                     | DoServidor::RotaDe { .. }
+                    | DoServidor::PingTela { .. }
+                    | DoServidor::Reacao { .. }
                     | DoServidor::Bemvindo { .. }
                     | DoServidor::Pong => {}
                 }

@@ -42,6 +42,12 @@ const SALA_MAX: usize = 64;
 const NOME_MAX: usize = 40;
 /// Intervalo mínimo entre dois `pedir_chave` do mesmo espectador.
 const PEDIR_CHAVE_MIN: Duration = Duration::from_millis(500);
+/// Intervalo mínimo entre dois pings na tela por conexão.
+const PING_TELA_MIN: Duration = Duration::from_millis(200);
+/// Intervalo mínimo entre duas reações por conexão.
+const REACAO_MIN: Duration = Duration::from_millis(300);
+/// Código máximo de reação aceito (0..=4).
+const REACAO_MAX: u8 = 4;
 
 /// Espectador que faz esta quantidade de ofertas diretas ao mesmo emissor dentro da janela
 /// não está conseguindo o P2P (ex.: CGNAT simétrico): passa para o repasse.
@@ -81,8 +87,18 @@ impl Membro {
 
 struct Sala {
     dono: String,
+    /// Expiração Unix do último convite emitido (usada para persistência entre reinícios).
+    expira: u64,
     vazia_desde: Option<Instant>,
     membros: HashMap<PeerId, Membro>,
+}
+
+/// Formato persistido em disco (`BIFROST_ESTADO`) para salas sobreviverem a reinícios.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SalaSalva {
+    id: String,
+    dono: String,
+    expira: u64,
 }
 
 impl Sala {
@@ -137,8 +153,8 @@ impl Sala {
         v
     }
 
-    /// Atualiza cada emissor: filhos diretos (quando mudam) e, se preciso, "publique
-    /// no repasse".
+    /// Atualiza cada emissor (filhos diretos + repasse) e cada espectador que atua como
+    /// pai na árvore P2P (lista de filhos).
     fn avisar_emissores(&mut self) {
         for e in self.emissores() {
             let filhos = self.com_rota(e, Rota::Direto);
@@ -160,6 +176,42 @@ impl Sala {
                     reserva: None,
                 });
                 m.avisou_repasse = true;
+            }
+        }
+        // Espectadores que ajudam na árvore recebem os filhos que apontam para eles.
+        let mut por_pai: HashMap<PeerId, Vec<PeerId>> = HashMap::new();
+        for (&id, m) in &self.membros {
+            if m.papel != Papel::Espectador {
+                continue;
+            }
+            for r in m.rotas.values() {
+                if let Rota::Arvore { pai } = *r {
+                    por_pai.entry(pai).or_default().push(id);
+                }
+            }
+        }
+        let espectadores: Vec<PeerId> = self
+            .membros
+            .iter()
+            .filter(|(_, m)| m.papel == Papel::Espectador)
+            .map(|(id, _)| *id)
+            .collect();
+        for p in espectadores {
+            let mut filhos = por_pai.remove(&p).unwrap_or_default();
+            filhos.sort_unstable();
+            filhos.dedup();
+            let Some(m) = self.membros.get_mut(&p) else {
+                continue;
+            };
+            let tinha = m
+                .filhos_avisados
+                .as_ref()
+                .is_some_and(|v| !v.is_empty());
+            if (!filhos.is_empty() || tinha) && m.filhos_avisados.as_ref() != Some(&filhos) {
+                m.enviar(DoServidor::Filhos {
+                    filhos: filhos.clone(),
+                });
+                m.filhos_avisados = Some(filhos);
             }
         }
     }
@@ -298,16 +350,70 @@ impl Estado {
         planejador: Arc<dyn PlanejadorRotas>,
         repasse: Option<Repasse>,
     ) -> Arc<Self> {
+        let mut salas = HashMap::new();
+        if let Some(caminho) = &cfg.arquivo_estado {
+            if let Ok(texto) = std::fs::read_to_string(caminho) {
+                if let Ok(salvas) = serde_json::from_str::<Vec<SalaSalva>>(&texto) {
+                    let agora = agora_unix();
+                    for s in salvas {
+                        if s.expira > agora {
+                            salas.insert(
+                                s.id,
+                                Sala {
+                                    dono: s.dono,
+                                    expira: s.expira,
+                                    vazia_desde: Some(Instant::now()),
+                                    membros: HashMap::new(),
+                                },
+                            );
+                        }
+                    }
+                    if !salas.is_empty() {
+                        tracing::info!(
+                            salas = salas.len(),
+                            arquivo = %caminho.display(),
+                            "salas restauradas do disco"
+                        );
+                    }
+                }
+            }
+        }
         Arc::new(Self {
             cfg,
             chave,
             verificador,
             planejador,
             repasse,
-            salas: Mutex::new(HashMap::new()),
+            salas: Mutex::new(salas),
             proximo_peer: AtomicU32::new(1),
             conexoes: AtomicUsize::new(0),
         })
+    }
+
+    /// Salva a lista de salas ativas em disco (escrita atômica tmp + rename), se configurado.
+    fn persistir_salas(&self) {
+        let Some(caminho) = &self.cfg.arquivo_estado else {
+            return;
+        };
+        let lista: Vec<SalaSalva> = self
+            .salas()
+            .iter()
+            .map(|(id, s)| SalaSalva {
+                id: id.clone(),
+                dono: s.dono.clone(),
+                expira: s.expira,
+            })
+            .collect();
+        let Ok(json) = serde_json::to_vec(&lista) else {
+            return;
+        };
+        if let Some(pai) = caminho.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = std::fs::create_dir_all(pai);
+        }
+        let tmp = caminho.with_extension("json.tmp");
+        if let Err(e) = std::fs::write(&tmp, &json).and_then(|_| std::fs::rename(&tmp, caminho)) {
+            tracing::warn!(%e, arquivo = %caminho.display(), "não deu para salvar o estado das salas");
+        }
     }
 
     fn salas(&self) -> MutexGuard<'_, HashMap<String, Sala>> {
@@ -347,16 +453,31 @@ impl Estado {
         })
     }
 
-    /// Apaga salas vazias há mais de `sala_vazia`.
+    /// Apaga salas vazias há mais de `sala_vazia` (com persistência ligada, mantém
+    /// enquanto algum convite da sala ainda não expirou).
     pub fn limpar(&self) {
         let prazo = self.cfg.limites.sala_vazia;
-        self.salas().retain(|id, s| {
-            let fica = s.vazia_desde.is_none_or(|t| t.elapsed() < prazo);
-            if !fica {
-                tracing::info!(sala = %id, "sala vazia apagada");
-            }
-            fica
-        });
+        let persistente = self.cfg.arquivo_estado.is_some();
+        let agora = agora_unix();
+        let mudou = {
+            let mut salas = self.salas();
+            let antes = salas.len();
+            salas.retain(|id, s| {
+                let fica = if persistente {
+                    s.vazia_desde.is_none() || s.expira > agora
+                } else {
+                    s.vazia_desde.is_none_or(|t| t.elapsed() < prazo)
+                };
+                if !fica {
+                    tracing::info!(sala = %id, "sala vazia apagada");
+                }
+                fica
+            });
+            salas.len() != antes
+        };
+        if mudou {
+            self.persistir_salas();
+        }
     }
 
     /// Quantas salas existem (diagnóstico e testes).
@@ -386,6 +507,7 @@ impl Estado {
         let mut id = [0u8; 16];
         rand::rng().fill_bytes(&mut id);
         let sala = URL_SAFE_NO_PAD.encode(id);
+        let expira = self.validade(None);
         {
             let mut salas = self.salas();
             if salas.len() >= self.cfg.limites.max_salas {
@@ -395,12 +517,13 @@ impl Estado {
                 sala.clone(),
                 Sala {
                     dono: dono.sujeito.clone(),
+                    expira,
                     vazia_desde: Some(Instant::now()),
                     membros: HashMap::new(),
                 },
             );
         }
-        let expira = self.validade(None);
+        self.persistir_salas();
         tracing::info!(%sala, "sala criada");
         Ok(SalaCriada {
             convite_emissor: self.chave.gerar(&sala, Papel::Emissor, expira),
@@ -417,14 +540,16 @@ impl Estado {
         sala: &str,
         pedido: &PedidoConvite,
     ) -> Result<ConviteGerado, Recusa> {
+        let expira = self.validade(pedido.validade_s);
         {
-            let salas = self.salas();
-            let s = salas.get(sala).ok_or(Recusa::SalaNaoExiste)?;
+            let mut salas = self.salas();
+            let s = salas.get_mut(sala).ok_or(Recusa::SalaNaoExiste)?;
             if s.dono != dono.sujeito {
                 return Err(Recusa::NaoEhDono);
             }
+            s.expira = s.expira.max(expira);
         }
-        let expira = self.validade(pedido.validade_s);
+        self.persistir_salas();
         Ok(ConviteGerado {
             convite: self.chave.gerar(sala, pedido.papel, expira),
             expira,
@@ -449,6 +574,7 @@ impl Estado {
                 }
             }
         }
+        self.persistir_salas();
         tracing::info!(%sala, "sala encerrada pelo dono");
         Ok(())
     }
@@ -655,6 +781,39 @@ impl Estado {
                         outro.enviar(DoServidor::Saiu { quem: id });
                     }
                     if m.papel == Papel::Espectador && !m.rotas.is_empty() {
+                        // Quem estava pendurado neste espectador (árvore) ganha rota nova.
+                        let orfaos: Vec<(PeerId, PeerId)> = s
+                            .membros
+                            .iter()
+                            .filter(|(_, o)| o.papel == Papel::Espectador)
+                            .flat_map(|(&oid, o)| {
+                                o.rotas.iter().filter_map(move |(&em, r)| {
+                                    (*r == Rota::Arvore { pai: id }).then_some((oid, em))
+                                })
+                            })
+                            .collect();
+                        for (orfao, emissor) in orfaos {
+                            let outros = s.info_espectadores(Some(emissor), orfao);
+                            let Some(mo) = s.membros.get(&orfao) else {
+                                continue;
+                            };
+                            let info = InfoEspectador {
+                                id: orfao,
+                                rota: None,
+                                upload_kbps: mo.upload_kbps,
+                                ajuda_transmitir: mo.ajuda_transmitir,
+                                nativo: mo.nativo,
+                            };
+                            let pl = self.planejador.planejar_para(emissor, &outros, &info);
+                            if let Some(mo) = s.membros.get_mut(&orfao) {
+                                mo.rotas.insert(emissor, pl.rota);
+                                mo.enviar(DoServidor::RotaDe {
+                                    emissor,
+                                    rota: pl.rota,
+                                    reserva: pl.reserva,
+                                });
+                            }
+                        }
                         s.avisar_emissores();
                     }
                     if s.membros.is_empty() {
@@ -683,9 +842,9 @@ impl Estado {
             return false;
         };
         // O repasse leva um emissor por espectador: com outro já lá, este segue direto.
-        if m.rotas.get(&emissor) != Some(&Rota::Direto)
-            || m.rotas.values().any(|r| *r == Rota::Repasse)
-        {
+        let rota_atual = m.rotas.get(&emissor).copied();
+        let eh_direto_ou_arvore = matches!(rota_atual, Some(Rota::Direto | Rota::Arvore { .. }));
+        if !eh_direto_ou_arvore || m.rotas.values().any(|r| *r == Rota::Repasse) {
             return false;
         }
         let agora = Instant::now();
@@ -744,6 +903,49 @@ impl Estado {
         self.salas()
             .get(sala)
             .is_some_and(|s| s.eh_emissor(emissor))
+    }
+
+    /// Espalha um ping na tela de `emissor` para todos na sala.
+    fn ping_tela(&self, sala: &str, de: PeerId, emissor: PeerId, x: f32, y: f32) {
+        let salas = self.salas();
+        let Some(s) = salas.get(sala) else { return };
+        if !s.eh_emissor(emissor) {
+            return;
+        }
+        let Some(nome) = s.membros.get(&de).map(|m| m.nome.clone()) else {
+            return;
+        };
+        for m in s.membros.values() {
+            m.enviar(DoServidor::PingTela {
+                emissor,
+                de,
+                nome: nome.clone(),
+                x,
+                y,
+            });
+        }
+    }
+
+    /// Espalha uma reação para todos na sala.
+    fn reacao(&self, sala: &str, de: PeerId, alvo: Option<PeerId>, tipo: u8) {
+        let salas = self.salas();
+        let Some(s) = salas.get(sala) else { return };
+        if let Some(a) = alvo {
+            if !s.eh_emissor(a) {
+                return;
+            }
+        }
+        let Some(nome) = s.membros.get(&de).map(|m| m.nome.clone()) else {
+            return;
+        };
+        for m in s.membros.values() {
+            m.enviar(DoServidor::Reacao {
+                de,
+                nome: nome.clone(),
+                alvo,
+                tipo,
+            });
+        }
     }
 }
 
@@ -891,6 +1093,8 @@ struct Sessao {
     balde: Balde,
     /// Último `pedir_chave` por destino (`None` = todos os emissores).
     ultimo_pedir_chave: HashMap<Option<PeerId>, Instant>,
+    ultimo_ping_tela: Option<Instant>,
+    ultima_reacao: Option<Instant>,
 }
 
 async fn conexao(estado: Arc<Estado>, socket: WebSocket, identidade: Option<Identidade>) {
@@ -956,6 +1160,8 @@ async fn conexao(estado: Arc<Estado>, socket: WebSocket, identidade: Option<Iden
         fechar: Arc::new(Notify::new()),
         dentro: None,
         ultimo_pedir_chave: HashMap::new(),
+        ultimo_ping_tela: None,
+        ultima_reacao: None,
     };
     let fim = sessao.ler(&mut rx_ws).await;
     match fim.0 {
@@ -1179,6 +1385,34 @@ impl Sessao {
                     tracing::debug!(peer = eu, perda_pct, rtt_ms, recebido_kbps, "estatística");
                 }
             }
+            DoCliente::PingTela { emissor, x, y } => {
+                if x.is_finite()
+                    && y.is_finite()
+                    && (0.0..=1.0).contains(&x)
+                    && (0.0..=1.0).contains(&y)
+                {
+                    let agora = Instant::now();
+                    if self
+                        .ultimo_ping_tela
+                        .is_none_or(|t| agora.saturating_duration_since(t) >= PING_TELA_MIN)
+                    {
+                        self.ultimo_ping_tela = Some(agora);
+                        self.estado.ping_tela(&sala, eu, emissor, x, y);
+                    }
+                }
+            }
+            DoCliente::Reacao { alvo, tipo } => {
+                if tipo <= REACAO_MAX {
+                    let agora = Instant::now();
+                    if self
+                        .ultima_reacao
+                        .is_none_or(|t| agora.saturating_duration_since(t) >= REACAO_MIN)
+                    {
+                        self.ultima_reacao = Some(agora);
+                        self.estado.reacao(&sala, eu, alvo, tipo);
+                    }
+                }
+            }
         }
         None
     }
@@ -1222,5 +1456,57 @@ mod testes {
         );
         // Erro que não é do tungstenite.
         assert_eq!(fim_por_erro(axum::Error::new(std::fmt::Error)).0, 1011);
+    }
+
+    #[test]
+    fn salas_sobrevivem_ao_reinicio_com_arquivo_estado() {
+        let dir = std::env::temp_dir().join(format!(
+            "bifrost-estado-teste-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let caminho = dir.join("salas.json");
+        let chave = ChaveConvite::aleatoria();
+        let dono = Identidade {
+            sujeito: "clevs".into(),
+            email: None,
+        };
+        let cfg = ConfigSinal {
+            arquivo_estado: Some(caminho.clone()),
+            ..Default::default()
+        };
+        let sala_id = {
+            let e1 = Estado::novo(
+                cfg.clone(),
+                chave.clone(),
+                Arc::new(crate::access::SemVerificacao),
+                Arc::new(crate::rotas::PlanejadorArvore::default()),
+                None,
+            );
+            let criada = e1.criar_sala(&dono).unwrap();
+            assert_eq!(e1.numero_de_salas(), 1);
+            criada.sala
+        };
+        assert!(caminho.exists());
+        let e2 = Estado::novo(
+            cfg,
+            chave,
+            Arc::new(crate::access::SemVerificacao),
+            Arc::new(crate::rotas::PlanejadorArvore::default()),
+            None,
+        );
+        assert_eq!(e2.numero_de_salas(), 1);
+        e2.gerar_convite(
+            &dono,
+            &sala_id,
+            &PedidoConvite {
+                papel: Papel::Espectador,
+                validade_s: Some(3600),
+            },
+        )
+        .expect("sala restaurada deveria aceitar novos convites");
+        e2.apagar_sala(&dono, &sala_id).unwrap();
+        assert_eq!(e2.numero_de_salas(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

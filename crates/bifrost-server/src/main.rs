@@ -8,7 +8,7 @@ use std::sync::Arc;
 use bifrost_server::access::{SemVerificacao, VerificadorAccess, VerificadorJwks};
 use bifrost_server::config::Config;
 use bifrost_server::repasse::Repasse;
-use bifrost_server::rotas::PlanejadorSimples;
+use bifrost_server::rotas::PlanejadorArvore;
 use bifrost_server::sinal::Estado;
 use tracing_subscriber::EnvFilter;
 
@@ -102,7 +102,7 @@ async fn main() -> ExitCode {
         cfg.sinal.clone(),
         cfg.chave.clone(),
         verificador,
-        Arc::new(PlanejadorSimples::default()),
+        Arc::new(PlanejadorArvore::default()),
         repasse,
     );
     let limpeza = estado.iniciar_limpeza();

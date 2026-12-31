@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bifrost_audio::{BlocoAudio, CapturaAudio, Faixa, Filtro, Selecao};
@@ -14,7 +14,7 @@ use bifrost_media::receptor::EventoReceptor;
 use bifrost_media::transmissor::REPASSE;
 use bifrost_media::{
     ConfigPipeline, ConfigTransmissor, EventoTransmissor, FonteAudio, FonteVideo, Pipeline,
-    Transmissor,
+    PonteCodificador, QuadroCodificado, Transmissor,
 };
 use bifrost_sinal::{
     Api, Assistindo, Conexao, ConfigEmissor, ConfigEspectador, Emissor, Entrada, Espectador,
@@ -150,8 +150,8 @@ fn iniciar_espectador(d: &Destino) -> Arc<Espectador> {
             sala: d.sala.clone(),
             convite: d.convite_espectador.clone(),
             nome: d.nome.clone(),
-            upload_kbps: None,
-            ajuda_transmitir: false,
+            upload_kbps: Some(25_000),
+            ajuda_transmitir: true,
             camera: false,
         },
         reconectar: true,
@@ -312,6 +312,30 @@ async fn laco(
                         enviar(Evento::ForaDoAr { emissor });
                     }
                     EventoEspectador::Caiu { motivo } => enviar(Evento::Caiu(motivo)),
+                    EventoEspectador::PingTela {
+                        emissor,
+                        de,
+                        nome,
+                        x,
+                        y,
+                    } => enviar(Evento::PingTela {
+                        emissor,
+                        de,
+                        nome,
+                        x,
+                        y,
+                    }),
+                    EventoEspectador::Reacao {
+                        de,
+                        nome,
+                        alvo,
+                        tipo,
+                    } => enviar(Evento::Reacao {
+                        de,
+                        nome,
+                        alvo,
+                        tipo,
+                    }),
                     EventoEspectador::Encerrado => enviar(Evento::Encerrado),
                 }
             }
@@ -363,6 +387,12 @@ async fn laco(
                             t.receptor.mudo(m);
                         }
                     }
+                    Comando::PingTela { emissor, x, y } => {
+                        esp.ping_tela(emissor, x, y);
+                    }
+                    Comando::Reacao { alvo, tipo } => {
+                        esp.reacao(alvo, tipo);
+                    }
                     Comando::Renomear(nome) => {
                         d.nome = nome;
                         tiles.clear();
@@ -385,6 +415,9 @@ async fn laco(
                                 "transmissão: a anterior ainda está encerrando; esta começa logo depois"
                             ),
                         }
+                    }
+                    Comando::TrocarTela(alvo) => {
+                        vaga_tela.enviar(CmdTx::TrocarTela(alvo));
                     }
                     Comando::PararTransmissao(fonte) => {
                         let vaga = match fonte {
@@ -542,6 +575,7 @@ fn ligar_tile(
 
 enum CmdTx {
     Parar,
+    TrocarTela(Option<super::AlvoTela>),
     Programas(Vec<String>),
     Silenciar(bool),
 }
@@ -560,14 +594,19 @@ pub fn fonte_de_teste() -> bool {
     std::env::var("BIFROST_FONTE_TESTE").is_ok_and(|v| !v.is_empty() && v != "0")
 }
 
+/// Destino trocável dos blocos de áudio (para troca de tela a quente sem perder som).
+type DestinoAudio = Arc<Mutex<flume::Sender<BlocoAudio>>>;
+
 /// Liga o som à pipeline passando por um fio que mede o nível (VU) e silencia.
 fn fio_do_som(
     blocos: flume::Receiver<BlocoAudio>,
     mudo: Arc<AtomicBool>,
     vu_visivel: Arc<AtomicBool>,
     tx: flume::Sender<Evento>,
-) -> flume::Receiver<BlocoAudio> {
+) -> (flume::Receiver<BlocoAudio>, DestinoAudio) {
     let (saida, rx) = flume::bounded(200);
+    let destino = Arc::new(Mutex::new(saida));
+    let destino_t = destino.clone();
     let _ = std::thread::Builder::new()
         .name("bifrost-som".into())
         .spawn(move || {
@@ -599,12 +638,41 @@ fn fio_do_som(
                     pico = 0.0;
                     n = 0;
                 }
-                if saida.send(b).is_err() {
-                    break;
+                let atual = destino_t.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if atual.send(b).is_err() {
+                    // Se o destino acabou de ser trocado numa troca a quente, tenta o novo.
+                    let novo = destino_t.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    if novo.same_channel(&atual) {
+                        break;
+                    }
                 }
             }
         });
-    rx
+    (rx, destino)
+}
+
+/// Encaminha os quadros da pipeline ativa para o canal estável do transmissor,
+/// permitindo trocar a pipeline a quente sem derrubar nenhuma conexão WebRTC.
+fn encaminhar_quadros(
+    origem: flume::Receiver<QuadroCodificado>,
+    destino: flume::Sender<QuadroCodificado>,
+    parar: Arc<AtomicBool>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("bifrost-ponte-midia".into())
+        .spawn(move || {
+            while !parar.load(Ordering::Relaxed) {
+                match origem.recv_timeout(Duration::from_millis(100)) {
+                    Ok(q) => {
+                        if destino.try_send(q).is_err() && destino.is_disconnected() {
+                            break;
+                        }
+                    }
+                    Err(flume::RecvTimeoutError::Timeout) => {}
+                    Err(flume::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        });
 }
 
 /// Som de teste: uma nota suave que sobe e desce de volume, em blocos de 10 ms no tempo real.
@@ -689,7 +757,7 @@ async fn transmitir(
     match r {
         Ok(mut t) => {
             if !pela_pessoa {
-                let motivo = t.rodar(fonte, &mut cmd, &enviar).await;
+                let motivo = t.rodar(fonte, &propria, &mut cmd, &enviar, &tx).await;
                 log::info!("transmissão ({fonte:?}): terminou ({motivo})");
             }
             t.encerrar(&propria, fonte).await;
@@ -816,13 +884,20 @@ const LARGURA_PROPRIA_CAMERA: u32 = 640;
 struct Transmissao {
     emissor: Option<Emissor>,
     transmissor: Option<Arc<Transmissor>>,
+    ponte: Arc<PonteCodificador>,
+    saida_midia: flume::Sender<QuadroCodificado>,
+    parar_encaminhador: Arc<AtomicBool>,
     pipeline: Option<Pipeline>,
     captura: Option<CapturaAudio>,
+    destino_audio: Option<DestinoAudio>,
     /// O acesso à tela ou à câmera (no Linux, a sessão do portal).
     sessao: Option<captura::Sessao>,
     mudo: Arc<AtomicBool>,
     parar_teste: Arc<AtomicBool>,
     resolucao: Option<(u32, u32)>,
+    fps: u32,
+    kbps: u32,
+    codificador_pedido: Option<bifrost_media::Codificador>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -882,28 +957,31 @@ async fn iniciar_transmissao(
     // 2. o som (só na tela; a câmera vai sem som do sistema para não duplicar áudio
     // quando tela e câmera estiverem no ar ao mesmo tempo)
     let mut captura = None;
+    let mut destino_audio = None;
     let camera = p.fonte == Fonte::Camera;
     let (audio, som) = if camera {
         (None, "Sem som (câmera)".to_string())
     } else if teste {
-        let rx = fio_do_som(
+        let (rx, dest) = fio_do_som(
             som_de_teste(parar_teste.clone()),
             mudo.clone(),
             vu_visivel.clone(),
             tx.clone(),
         );
+        destino_audio = Some(dest);
         (Some(FonteAudio::Blocos(rx)), "Som de teste".to_string())
     } else {
         let sel = selecao(&p.programas);
         match tokio::task::spawn_blocking(move || CapturaAudio::programas(sel)).await {
             Ok(Ok(c)) => {
-                let rx = fio_do_som(
+                let (rx, dest) = fio_do_som(
                     c.blocos().clone(),
                     mudo.clone(),
                     vu_visivel.clone(),
                     tx.clone(),
                 );
                 captura = Some(c);
+                destino_audio = Some(dest);
                 (
                     Some(FonteAudio::Blocos(rx)),
                     super::descrever_som(&p.programas),
@@ -1020,7 +1098,12 @@ async fn iniciar_transmissao(
         .map(|c| format!("{c:?}"))
         .unwrap_or_default();
 
-    // 4. envio P2P e sinalização
+    // 4. envio P2P e sinalização (atrás da ponte para permitir troca de tela a quente)
+    let ponte = PonteCodificador::nova(pipeline.controle());
+    let (saida_midia, rx_estavel) = flume::bounded::<QuadroCodificado>(1024);
+    let parar_encaminhador = Arc::new(AtomicBool::new(false));
+    encaminhar_quadros(quadros, saida_midia.clone(), parar_encaminhador.clone());
+
     let transmissor = Arc::new(
         Transmissor::iniciar(
             ConfigTransmissor {
@@ -1029,8 +1112,8 @@ async fn iniciar_transmissao(
                 bitrate_max_kbps: if bwe { 20_000 } else { kbps },
                 ..Default::default()
             },
-            quadros,
-            pipeline.controle(),
+            rx_estavel,
+            ponte.clone(),
         )
         .map_err(|e| format!("Não deu para abrir o envio: {e}"))?,
     );
@@ -1059,22 +1142,153 @@ async fn iniciar_transmissao(
     Ok(Transmissao {
         emissor: Some(emissor),
         transmissor: Some(transmissor),
+        ponte,
+        saida_midia,
+        parar_encaminhador,
         pipeline: Some(pipeline),
         captura,
+        destino_audio,
         sessao,
         mudo,
         parar_teste,
         resolucao,
+        fps,
+        kbps,
+        codificador_pedido,
     })
 }
 
 impl Transmissao {
+    /// Troca a tela/janela compartilhada sem derrubar os espectadores nem o áudio.
+    async fn trocar_tela(
+        &mut self,
+        alvo: Option<super::AlvoTela>,
+        propria: &Propria,
+        enviar: &impl Fn(EventoTransmissao),
+        tx_ev: &flume::Sender<Evento>,
+    ) {
+        let aberta = match captura::abrir_tela(alvo, std::future::pending(), |_| {}).await {
+            Ok(a) => a,
+            Err(e) => {
+                if !e.contains("cancelou") && e != "cancelado" {
+                    let _ = tx_ev.send(Evento::Aviso(format!("Não deu para trocar a tela: {e}")));
+                }
+                return;
+            }
+        };
+        let (tx_novo_audio, audio) = if self.destino_audio.is_some() {
+            let (tx_a, rx_a) = flume::bounded(200);
+            (Some(tx_a), Some(FonteAudio::Blocos(rx_a)))
+        } else {
+            (None, None)
+        };
+        let local = propria.painel_e_ligado(Fonte::Tela).map(|(painel, ligado)| RamoLocal {
+            largura: LARGURA_PROPRIA_TELA,
+            fps: 20,
+            ligado,
+            entregar: Arc::new(move |q| {
+                painel.publicar(QuadroTela {
+                    largura: q.largura,
+                    altura: q.altura,
+                    formato: Formato::Rgba,
+                    pixels: q.rgba.into(),
+                })
+            }),
+        });
+        let com_reserva = tem_reserva(&aberta.video);
+        let reserva_dmabuf = if com_reserva {
+            copiar_video(&aberta.video).map(|v| (v, copiar_audio(&audio)))
+        } else {
+            None
+        };
+        let local_reserva = propria.painel_e_ligado(Fonte::Tela).map(|(painel, ligado)| RamoLocal {
+            largura: LARGURA_PROPRIA_TELA,
+            fps: 20,
+            ligado,
+            entregar: Arc::new(move |q| {
+                painel.publicar(QuadroTela {
+                    largura: q.largura,
+                    altura: q.altura,
+                    formato: Formato::Rgba,
+                    pixels: q.rgba.into(),
+                })
+            }),
+        });
+        let cfg = ConfigPipeline {
+            video: Some(aberta.video),
+            audio,
+            codificador: self.codificador_pedido,
+            bitrate_kbps: self.kbps,
+            fps_max: self.fps,
+            local,
+            ..Default::default()
+        };
+        let r = match subir_pipeline(cfg).await {
+            Ok(ok) => Ok(ok),
+            Err(e) if com_reserva => match reserva_dmabuf {
+                Some((v, a)) => {
+                    subir_pipeline(ConfigPipeline {
+                        video: Some(v),
+                        audio: a,
+                        codificador: self.codificador_pedido,
+                        bitrate_kbps: self.kbps,
+                        fps_max: self.fps,
+                        dmabuf: false,
+                        local: local_reserva,
+                        ..Default::default()
+                    })
+                    .await
+                }
+                None => Err(e),
+            },
+            Err(e) => Err(e),
+        };
+        let (nova_pipeline, novos_quadros) = match r {
+            Ok(ok) => ok,
+            Err(e) => {
+                if let Some(s) = aberta.sessao {
+                    captura::fechar(s).await;
+                }
+                let _ = tx_ev.send(Evento::Aviso(format!("Não deu para trocar a tela: {e}")));
+                return;
+            }
+        };
+
+        // Troca atômica: áudio, controle do codificador, encaminhador de quadros e pipeline.
+        if let (Some(dest), Some(tx_a)) = (&self.destino_audio, tx_novo_audio) {
+            *dest.lock().unwrap_or_else(|e| e.into_inner()) = tx_a;
+        }
+        self.ponte.trocar(nova_pipeline.controle());
+        let novo_parar = Arc::new(AtomicBool::new(false));
+        let antigo_parar = std::mem::replace(&mut self.parar_encaminhador, novo_parar.clone());
+        antigo_parar.store(true, Ordering::Relaxed);
+        encaminhar_quadros(novos_quadros, self.saida_midia.clone(), novo_parar);
+
+        let antiga_pipeline = self.pipeline.replace(nova_pipeline);
+        let antiga_sessao = std::mem::replace(&mut self.sessao, aberta.sessao);
+        self.resolucao = aberta.resolucao;
+        log::info!("transmissão: tela trocada a quente ({:?})", self.resolucao);
+        enviar(EventoTransmissao::FonteTrocada {
+            resolucao: self.resolucao,
+        });
+
+        // Fecha a captura e a pipeline antigas em segundo plano para não pausar o laço.
+        tokio::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || drop(antiga_pipeline)).await;
+            if let Some(s) = antiga_sessao {
+                captura::fechar(s).await;
+            }
+        });
+    }
+
     /// Fica no ar até parar; devolve o motivo (para o log).
     async fn rodar(
         &mut self,
         fonte: Fonte,
+        propria: &Propria,
         cmd: &mut mpsc::UnboundedReceiver<CmdTx>,
         enviar: &impl Fn(EventoTransmissao),
+        tx_ev: &flume::Sender<Evento>,
     ) -> String {
         let Some(emissor) = &self.emissor else {
             return "sem emissor".into();
@@ -1155,6 +1369,12 @@ impl Transmissao {
                 c = cmd.recv() => match c {
                     None => return "o motor saiu".into(),
                     Some(CmdTx::Parar) => return "a pessoa parou".into(),
+                    Some(CmdTx::TrocarTela(alvo)) if fonte == Fonte::Tela => {
+                        self.trocar_tela(alvo, propria, enviar, tx_ev).await;
+                        bytes_antes = 0;
+                        ultimas_medidas = None;
+                    }
+                    Some(CmdTx::TrocarTela(_)) => {}
                     Some(CmdTx::Silenciar(m)) => self.mudo.store(m, Ordering::Relaxed),
                     Some(CmdTx::Programas(l)) => {
                         if let Some(c) = &self.captura {
@@ -1172,6 +1392,7 @@ impl Transmissao {
             e.sair().await;
         }
         self.parar_teste.store(true, Ordering::Relaxed);
+        self.parar_encaminhador.store(true, Ordering::Relaxed);
         propria.fechar(fonte);
         let transmissor = self.transmissor.take();
         let pipeline = self.pipeline.take();

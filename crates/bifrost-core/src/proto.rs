@@ -78,6 +78,17 @@ pub enum DoCliente {
     PedirChaveDe {
         emissor: PeerId,
     },
+    /// Apontar um ponto na tela transmitida por `emissor` (`x`, `y` em `0.0..=1.0`).
+    PingTela {
+        emissor: PeerId,
+        x: f32,
+        y: f32,
+    },
+    /// Reação rápida (0..=4), opcionalmente direcionada a uma transmissão `alvo`.
+    Reacao {
+        alvo: Option<PeerId>,
+        tipo: u8,
+    },
 }
 
 /// Mensagens do servidor para o cliente.
@@ -146,6 +157,21 @@ pub enum DoServidor {
         rota: Rota,
         reserva: Option<Rota>,
     },
+    /// Alguém apontou um ponto (`x`, `y` em `0.0..=1.0`) na transmissão de `emissor`.
+    PingTela {
+        emissor: PeerId,
+        de: PeerId,
+        nome: String,
+        x: f32,
+        y: f32,
+    },
+    /// Reação enviada por `de` (opcionalmente para a transmissão `alvo`).
+    Reacao {
+        de: PeerId,
+        nome: String,
+        alvo: Option<PeerId>,
+        tipo: u8,
+    },
 }
 
 impl DoCliente {
@@ -161,6 +187,8 @@ impl DoCliente {
             DoCliente::Sair => "sair",
             DoCliente::Ping => "ping",
             DoCliente::PedirChaveDe { .. } => "pedir_chave_de",
+            DoCliente::PingTela { .. } => "ping_tela",
+            DoCliente::Reacao { .. } => "reacao",
         }
     }
 }
@@ -182,6 +210,8 @@ impl DoServidor {
             DoServidor::NoAr { .. } => "no_ar",
             DoServidor::ForaDoAr { .. } => "fora_do_ar",
             DoServidor::RotaDe { .. } => "rota_de",
+            DoServidor::PingTela { .. } => "ping_tela",
+            DoServidor::Reacao { .. } => "reacao",
         }
     }
 }
@@ -274,6 +304,15 @@ mod testes {
                 rtt_ms: 0,
                 recebido_kbps: 0,
             },
+            DoCliente::PingTela {
+                emissor: 1,
+                x: 0.5,
+                y: 0.5,
+            },
+            DoCliente::Reacao {
+                alvo: Some(1),
+                tipo: 2,
+            },
         ];
         for m in c {
             let v: serde_json::Value = serde_json::to_value(&m).unwrap();
@@ -318,6 +357,19 @@ mod testes {
                 quem: 1,
                 nome: String::new(),
                 papel: Papel::Emissor,
+            },
+            DoServidor::PingTela {
+                emissor: 1,
+                de: 2,
+                nome: String::new(),
+                x: 0.5,
+                y: 0.5,
+            },
+            DoServidor::Reacao {
+                de: 2,
+                nome: String::new(),
+                alvo: None,
+                tipo: 0,
             },
         ];
         for m in s {

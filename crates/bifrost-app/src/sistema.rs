@@ -66,13 +66,93 @@ pub fn icone_da_barra(id: window::Id) -> Task<Message> {
     }
 }
 
-/// No Wayland (e no X11 com GNOME/KDE) o ícone da barra de tarefas vem do
-/// `bifrost.desktop`. Os pacotes .deb e do Arch o instalam; o AppImage e o binário solto
-/// não. Nesse caso grava um para o usuário, apontando para onde o programa está agora.
+/// No Wayland (e no X11 com GNOME/KDE) o ícone da barra de tarefas e o protocolo
+/// `bifrost://` vêm do `bifrost.desktop`. No Windows, o protocolo `bifrost://` fica em
+/// `HKCU\Software\Classes\bifrost` (não exige administrador, vale também para o portable).
 pub fn instalar_atalho() {
     #[cfg(target_os = "linux")]
     if let Err(e) = linux::instalar_atalho() {
         log::warn!("atalho: não deu para gravar o bifrost.desktop: {e}");
+    }
+    #[cfg(windows)]
+    if let Err(e) = windows::registrar_protocolo() {
+        log::warn!("protocolo bifrost://: não deu para registrar: {e}");
+    }
+}
+
+/// Abre um link HTTPS no navegador padrão do sistema.
+pub fn abrir_no_navegador(url: &str) {
+    if !url.starts_with("https://") {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    /// Registra o esquema `bifrost://` em HKCU (sem precisar de administrador).
+    pub fn registrar_protocolo() -> std::io::Result<()> {
+        let exe = std::env::current_exe()?;
+        let exe_str = exe.to_string_lossy();
+        let cmd_val = format!("\"{exe_str}\" \"%1\"");
+        let reg = |args: &[&str]| -> std::io::Result<()> {
+            let _ = Command::new("reg")
+                .args(args)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()?;
+            Ok(())
+        };
+        reg(&[
+            "add",
+            r"HKCU\Software\Classes\bifrost",
+            "/ve",
+            "/d",
+            "URL:Bifrost Protocol",
+            "/f",
+        ])?;
+        reg(&[
+            "add",
+            r"HKCU\Software\Classes\bifrost",
+            "/v",
+            "URL Protocol",
+            "/d",
+            "",
+            "/f",
+        ])?;
+        reg(&[
+            "add",
+            r"HKCU\Software\Classes\bifrost\DefaultIcon",
+            "/ve",
+            "/d",
+            &format!("\"{exe_str}\",0"),
+            "/f",
+        ])?;
+        reg(&[
+            "add",
+            r"HKCU\Software\Classes\bifrost\shell\open\command",
+            "/ve",
+            "/d",
+            &cmd_val,
+            "/f",
+        ])?;
+        Ok(())
     }
 }
 
@@ -105,7 +185,13 @@ mod linux {
         let real = std::env::current_exe()?;
         liberar_captura(&dados, &real)?;
         let exe = var("APPIMAGE").map_or(real, PathBuf::from);
-        gravar(&dados, &exe, instalado)
+        if gravar(&dados, &exe, instalado)? {
+            // Registra o protocolo `bifrost://` no ambiente (ignora se xdg-mime faltar).
+            let _ = std::process::Command::new("xdg-mime")
+                .args(["default", "bifrost.desktop", "x-scheme-handler/bifrost"])
+                .spawn();
+        }
+        Ok(())
     }
 
     /// O KWin só deixa listar e capturar telas sem o portal quem tem um `.desktop` que pede
@@ -136,25 +222,25 @@ mod linux {
         std::fs::write(&f, novo)
     }
 
-    pub fn gravar(dados: &Path, exe: &Path, instalado: bool) -> std::io::Result<()> {
+    pub fn gravar(dados: &Path, exe: &Path, instalado: bool) -> std::io::Result<bool> {
         let atalho = dados.join("applications/bifrost.desktop");
         let atual = std::fs::read_to_string(&atalho).ok();
         if atual.as_ref().is_some_and(|t| !t.contains(MARCA)) {
-            return Ok(());
+            return Ok(false);
         }
         if instalado {
             // O pacote do sistema chegou depois: o nosso esconderia o dele.
-            return match atual {
-                Some(_) => std::fs::remove_file(&atalho),
-                None => Ok(()),
-            };
+            if atual.is_some() {
+                std::fs::remove_file(&atalho)?;
+            }
+            return Ok(false);
         }
         let novo = DESKTOP.replace(
-            &format!("Exec={NO_PACOTE}\n"),
-            &format!("Exec={}\n{MARCA}\n", citar(exe)),
+            &format!("Exec={NO_PACOTE} %u\n"),
+            &format!("Exec={} %u\n{MARCA}\n", citar(exe)),
         );
         if atual.as_deref() == Some(novo.as_str()) {
-            return Ok(());
+            return Ok(false);
         }
         let icones = dados.join("icons/hicolor");
         for (pasta, nome, bytes) in [
@@ -168,7 +254,7 @@ mod linux {
         std::fs::create_dir_all(dados.join("applications"))?;
         std::fs::write(&atalho, novo)?;
         log::info!("atalho: gravado em {}", atalho.display());
-        Ok(())
+        Ok(true)
     }
 
     /// O caminho entre aspas, como o `Exec=` do padrão pede (espaços, `%`, `$`…).
@@ -202,7 +288,8 @@ mod linux {
 
             gravar(&d, Path::new("/opt/meu app/bifrost"), false).unwrap();
             let t = std::fs::read_to_string(&f).unwrap();
-            assert!(t.contains("Exec=\"/opt/meu app/bifrost\"\n"), "{t}");
+            assert!(t.contains("Exec=\"/opt/meu app/bifrost\" %u\n"), "{t}");
+            assert!(t.contains("MimeType=x-scheme-handler/bifrost;\n"), "{t}");
             assert!(d.join("icons/hicolor/scalable/apps/bifrost.svg").exists());
 
             let c = d.join("applications/bifrost-captura.desktop");
@@ -223,7 +310,7 @@ mod linux {
             // mudou de lugar: acompanha
             gravar(&d, Path::new("/novo/100%$"), false).unwrap();
             let t = std::fs::read_to_string(&f).unwrap();
-            assert!(t.contains("Exec=\"/novo/100%%\\\\$\"\n"), "{t}");
+            assert!(t.contains("Exec=\"/novo/100%%\\\\$\" %u\n"), "{t}");
 
             // o pacote do sistema foi instalado: o nosso sai
             gravar(&d, Path::new("/novo/bifrost"), true).unwrap();

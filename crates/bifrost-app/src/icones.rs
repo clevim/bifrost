@@ -102,3 +102,24 @@ icone!(
     GRADE,
     r#"<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>"#
 );
+// Troca de tela a quente, opacidade do PiP, moldura limpa e reações.
+icone!(
+    TROCAR,
+    r#"<path d="m16 3 4 4-4 4"/><path d="M20 7H4"/><path d="m8 21-4-4 4-4"/><path d="M4 17h16"/>"#
+);
+icone!(
+    OPACIDADE,
+    r#"<path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z"/>"#
+);
+icone!(
+    MOLDURA,
+    r#"<rect x="3" y="4" width="18" height="16" rx="2" stroke-dasharray="4 3"/>"#
+);
+icone!(
+    FAISCA,
+    r#"<path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2z"/>"#
+);
+icone!(
+    BAIXAR,
+    r#"<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/>"#
+);

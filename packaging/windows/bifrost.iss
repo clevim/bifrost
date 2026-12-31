@@ -25,6 +25,8 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequiredOverridesAllowed=dialog
 WizardStyle=modern
+CloseApplications=yes
+RestartApplications=yes
 
 [Languages]
 Name: "pt"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
@@ -34,6 +36,12 @@ Name: "atalho"; Description: "Criar atalho na área de trabalho"
 
 [Files]
 Source: "{#Origem}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
+
+[Registry]
+Root: HKCU; Subkey: "Software\Classes\bifrost"; ValueType: string; ValueName: ""; ValueData: "URL:Bifrost"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\bifrost"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\bifrost\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\Bifrost.exe,0"
+Root: HKCU; Subkey: "Software\Classes\bifrost\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\Bifrost.exe"" ""%1"""
 
 [Icons]
 Name: "{group}\Bifröst"; Filename: "{app}\Bifrost.exe"

@@ -194,6 +194,8 @@ pub struct Tela {
     pub reduzir: bool,
     /// Janela minimizada: para de pedir redesenho e envio de textura à GPU.
     pub pausado: bool,
+    /// Opacidade do PiP flutuante (`1.0` normal).
+    pub opacidade: f32,
 }
 
 #[derive(Debug)]
@@ -261,7 +263,7 @@ impl<M> shader::Program<M> for Tela {
             geracao: self.painel.geracao(),
             quadro: self.painel.atual(),
             escala: 0.94 + 0.06 * entrada,
-            opacidade: opacidade * entrada,
+            opacidade: opacidade * entrada * self.opacidade.clamp(0.2, 1.0),
             desfoque: desfoque + 6.0 * (1.0 - entrada),
             espelhar: self.espelhar,
         }

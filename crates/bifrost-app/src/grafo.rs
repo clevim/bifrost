@@ -47,6 +47,18 @@ pub struct Satelite {
     pub assistindo: bool,
     /// Índices (em `Grafo::nos`) de quem está assistindo esta tela.
     pub vendo: Vec<usize>,
+    /// Nível de áudio atual (0..1) para pulsar o anel e o halo do satélite.
+    pub vu: f32,
+}
+
+/// Reação recebida para animar no grafo (feixe de partículas ou pulso no nó).
+#[derive(Debug, Clone)]
+pub struct ReacaoGrafo {
+    pub id: u64,
+    pub de: PeerId,
+    pub alvo: Option<PeerId>,
+    pub tipo: u8,
+    pub cor: Color,
 }
 
 /// Estado das ações do menu radial do seu nó.
@@ -76,6 +88,10 @@ pub struct Grafo {
     pub pausado: bool,
     /// Limite de quadros por segundo do grafo (no ar, metade para poupar GPU/CPU).
     pub fps: f32,
+    /// Reações ativas para disparar feixes/explosões de partículas no grafo.
+    pub reacoes: Vec<ReacaoGrafo>,
+    /// Última troca de tela a quente (pulsa o satélite da sua tela).
+    pub troca_tela: Option<Instant>,
 }
 
 const RAIO_NO: f32 = 23.0;
@@ -345,6 +361,18 @@ struct Dissolvendo {
     pulsou_retorno: bool,
 }
 
+/// Feixe ou explosão de partículas de uma reação no grafo.
+struct FeixeReacao {
+    origem: Point,
+    destino: Option<Point>,
+    cor: Color,
+    tipo: u8,
+    idade: f32,
+    duracao: f32,
+    semente: u64,
+    pulsou_chegada: bool,
+}
+
 /// Tudo o que anda no palco.
 #[derive(Default)]
 struct Palco {
@@ -364,6 +392,9 @@ struct Palco {
     iniciado: bool,
     formando: Vec<Formando>,
     dissolvendo: Vec<Dissolvendo>,
+    feixes_reacao: Vec<FeixeReacao>,
+    ultima_reacao_vista: u64,
+    ultima_troca_vista: Option<Instant>,
 }
 
 /// Onde a mensagem do meio fica (centro e semi-eixos da elipse que os nós evitam).
@@ -811,6 +842,77 @@ impl Palco {
 
         self.sats_vistos = atuais;
         self.iniciado = true;
+
+        // 3. Reações novas -> feixe de partículas até o satélite alvo ou explosão no nó
+        for r in &g.reacoes {
+            if r.id <= self.ultima_reacao_vista {
+                continue;
+            }
+            self.ultima_reacao_vista = r.id;
+            let origem = self
+                .nos
+                .get(&r.de)
+                .map(|v| v.pos)
+                .or_else(|| g.meu_no().and_then(|eu| self.nos.get(&eu.id).map(|v| v.pos)));
+            let Some(origem) = origem else { continue };
+            let destino = r.alvo.and_then(|em| {
+                self.sats_vistos
+                    .get(&ChaveSat::Remoto(em))
+                    .map(|s| s.pos)
+                    .or_else(|| {
+                        // Reação para a própria tela/câmera
+                        g.meu_no().and_then(|eu| {
+                            eu.telas.iter().find(|s| s.emissor == em).and_then(|s| {
+                                self.sats_vistos.get(&ChaveSat::de(s)).map(|sv| sv.pos)
+                            })
+                        })
+                    })
+            });
+            if let Some(v) = self.nos.get_mut(&r.de) {
+                v.pulsar(120.0);
+            }
+            self.ondas.push(Onda {
+                centro: origem,
+                cor: r.cor,
+                idade: 0.0,
+                duracao: 0.55,
+                raio_max: 62.0,
+            });
+            self.feixes_reacao.push(FeixeReacao {
+                origem,
+                destino,
+                cor: r.cor,
+                tipo: r.tipo,
+                idade: 0.0,
+                duracao: if destino.is_some() { 1.05 } else { 0.9 },
+                semente: r.id.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                pulsou_chegada: false,
+            });
+        }
+
+        // 4. Troca de tela a quente -> pulso duplo no satélite da sua tela
+        if g.troca_tela.is_some() && g.troca_tela != self.ultima_troca_vista {
+            self.ultima_troca_vista = g.troca_tela;
+            if let Some(info) = self.sats_vistos.get(&ChaveSat::Proprio(false)).copied() {
+                self.ondas.push(Onda {
+                    centro: info.pos,
+                    cor: tema::FOCO,
+                    idade: 0.0,
+                    duracao: 0.65,
+                    raio_max: 72.0,
+                });
+                self.ondas.push(Onda {
+                    centro: info.pos,
+                    cor: info.cor,
+                    idade: 0.0,
+                    duracao: 0.45,
+                    raio_max: 48.0,
+                });
+                if let Some(v) = self.nos.get_mut(&info.dono) {
+                    v.pulsar(130.0);
+                }
+            }
+        }
     }
 
     /// Avança a física das partículas de formação e explosão/dissolução dos satélites.
@@ -868,6 +970,26 @@ impl Palco {
             }
         }
         self.dissolvendo.retain(|dis| dis.idade < dis.duracao);
+
+        // Feixes de reação
+        let mut ondas_chegada = Vec::new();
+        for fx in &mut self.feixes_reacao {
+            fx.idade += dt;
+            if !fx.pulsou_chegada && fx.idade >= fx.duracao * 0.68 {
+                fx.pulsou_chegada = true;
+                if let Some(dest) = fx.destino {
+                    ondas_chegada.push(Onda {
+                        centro: dest,
+                        cor: fx.cor,
+                        idade: 0.0,
+                        duracao: 0.52,
+                        raio_max: 58.0,
+                    });
+                }
+            }
+        }
+        self.ondas.extend(ondas_chegada);
+        self.feixes_reacao.retain(|fx| fx.idade < fx.duracao);
     }
 
     /// Progresso da formação de um satélite (None = já formado; Some(0..1) = materializando).
@@ -1763,8 +1885,14 @@ impl<M: From<Acao>> canvas::Program<M> for Grafo {
                 }
             }
 
-            // O anel de grãos
+            // O anel de grãos (pulsa sutilmente com o som transmitido)
             if let Some(v) = vivo {
+                let som_no = no.telas.iter().map(|s| s.vu).fold(0.0f32, f32::max);
+                let escala_anel = (if no.voce {
+                    1.0 + 0.06 * palco.radial_abertura
+                } else {
+                    1.0
+                }) + 0.065 * som_no.clamp(0.0, 1.0);
                 anel(
                     &mut f,
                     centro_no,
@@ -1773,11 +1901,7 @@ impl<M: From<Acao>> canvas::Program<M> for Grafo {
                     chega,
                     t,
                     self.reduzir,
-                    if no.voce {
-                        1.0 + 0.06 * palco.radial_abertura
-                    } else {
-                        1.0
-                    },
+                    escala_anel,
                 );
             }
 
@@ -1876,27 +2000,32 @@ impl<M: From<Acao>> canvas::Program<M> for Grafo {
                     _ => (brota, brota),
                 };
 
-                // Micro-anel vivo de poeira estelar orbitando o satélite já cristalizado
+                // Micro-anel vivo de poeira estelar orbitando o satélite (reativo ao som)
+                let energia_som = s.vu.clamp(0.0, 1.0);
                 if !self.reduzir && vis > 0.25 {
                     let mut halo_sat = canvas::path::Builder::new();
                     let em_foco = foco == Some(Foco::Satelite(s.emissor));
-                    let vel_sat = if em_foco { 1.35 } else { 0.65 };
+                    let vel_sat = if em_foco { 1.35 } else { 0.65 } + energia_som * 1.9;
                     for k in 0..10 {
                         let a = t * vel_sat * if k % 2 == 0 { 1.0 } else { -0.7 }
                             + TAU * k as f32 / 10.0;
-                        let rr = RAIO_SAT + 5.5 + (k % 3) as f32 * 2.0 + (t * 1.6 + k as f32).sin();
+                        let rr = RAIO_SAT
+                            + 5.5
+                            + (k % 3) as f32 * 2.0
+                            + (t * 1.6 + k as f32).sin()
+                            + energia_som * 6.5;
                         let pt = Point::new(c.x + a.cos() * rr, c.y + a.sin() * rr);
-                        halo_sat.circle(pt, if em_foco { 1.25 } else { 0.95 });
+                        halo_sat.circle(
+                            pt,
+                            (if em_foco { 1.25 } else { 0.95 }) + energia_som * 0.65,
+                        );
                     }
                     f.fill(
                         &halo_sat.build(),
                         tema::alfa(
                             no.cor,
-                            (if foco == Some(Foco::Satelite(s.emissor)) {
-                                0.72
-                            } else {
-                                0.42
-                            }) * vis,
+                            ((if em_foco { 0.72 } else { 0.42 }) + energia_som * 0.35).min(0.95)
+                                * vis,
                         ),
                     );
                 }
@@ -1905,6 +2034,15 @@ impl<M: From<Acao>> canvas::Program<M> for Grafo {
                 let rs = RAIO_SAT * escala_mat * if em_foco { 1.15 } else { 1.0 };
                 if rs < 0.5 {
                     continue;
+                }
+                // Pulso suave de energia sonora em volta do satélite
+                if energia_som > 0.05 && vis > 0.25 {
+                    f.stroke(
+                        &Path::circle(c, rs + 4.0 + energia_som * 11.0),
+                        Stroke::default()
+                            .with_color(tema::alfa(no.cor, (0.18 + 0.48 * energia_som) * vis))
+                            .with_width(1.2 + energia_som * 1.4),
+                    );
                 }
                 if em_foco || s.assistindo || s.sua {
                     f.fill(
@@ -1982,6 +2120,9 @@ impl<M: From<Acao>> canvas::Program<M> for Grafo {
             }
             for dis in &palco.dissolvendo {
                 desenhar_dissolvendo(&mut f, dis);
+            }
+            for fx in &palco.feixes_reacao {
+                desenhar_feixe_reacao(&mut f, fx, centro);
             }
         }
 
@@ -2649,6 +2790,75 @@ fn icone_radial(
     }
 }
 
+/// Desenha o feixe/explosão de partículas de uma reação no grafo.
+fn desenhar_feixe_reacao(f: &mut Frame, fx: &FeixeReacao, centro: Point) {
+    let u = (fx.idade / fx.duracao).clamp(0.0, 1.0);
+    let fade = if u < 0.15 {
+        u / 0.15
+    } else {
+        (1.0 - ((u - 0.15) / 0.85)).powi(2)
+    };
+    let mut rng = Sorteio(fx.semente);
+    match fx.destino {
+        Some(dest) => {
+            // Arco suave da pessoa até o satélite alvo, com 16 faíscas e o ícone na ponta.
+            let meio = Point::new(
+                (fx.origem.x + dest.x) * 0.5,
+                (fx.origem.y + dest.y) * 0.5,
+            );
+            let dir = meio - centro;
+            let len = (dir.x * dir.x + dir.y * dir.y).sqrt().max(1.0);
+            let ctrl = meio + Vector::new(dir.x / len, dir.y / len) * 54.0;
+            let ponto = |s: f32| {
+                let m = 1.0 - s;
+                Point::new(
+                    m * m * fx.origem.x + 2.0 * m * s * ctrl.x + s * s * dest.x,
+                    m * m * fx.origem.y + 2.0 * m * s * ctrl.y + s * s * dest.y,
+                )
+            };
+            let mut graos = canvas::path::Builder::new();
+            for k in 0..16 {
+                let atraso = k as f32 * 0.022;
+                let s = movimento::sai(((u * 1.25) - atraso).clamp(0.0, 1.0));
+                let p = ponto(s);
+                let jx = rng.entre(-7.0, 7.0) * (1.0 - s * 0.6);
+                let jy = rng.entre(-7.0, 7.0) * (1.0 - s * 0.6);
+                graos.circle(Point::new(p.x + jx, p.y + jy), (2.4 - k as f32 * 0.09).max(0.8));
+            }
+            f.fill(&graos.build(), tema::alfa(fx.cor, 0.88 * fade));
+            let ponta = ponto(movimento::sai((u * 1.2).clamp(0.0, 1.0)));
+            f.fill(&Path::circle(ponta, 11.0), tema::alfa(tema::CHAO, 0.72 * fade));
+            f.stroke(
+                &Path::circle(ponta, 11.0),
+                Stroke::default()
+                    .with_color(tema::alfa(fx.cor, 0.9 * fade))
+                    .with_width(1.4),
+            );
+            crate::enfeites::desenhar_simbolo_reacao(f, ponta, 5.4, fx.tipo, tema::alfa(fx.cor, fade));
+        }
+        None => {
+            // Reação geral: explosão radial de faíscas + ícone subindo sobre o nó.
+            let mut graos = canvas::path::Builder::new();
+            for k in 0..14 {
+                let ang = TAU * k as f32 / 14.0 + rng.entre(-0.2, 0.2);
+                let rr = 24.0 + movimento::sai(u) * rng.entre(30.0, 68.0);
+                let p = Point::new(fx.origem.x + ang.cos() * rr, fx.origem.y + ang.sin() * rr);
+                graos.circle(p, (2.2 - u * 1.2).max(0.7));
+            }
+            f.fill(&graos.build(), tema::alfa(fx.cor, 0.85 * fade));
+            let p = Point::new(fx.origem.x, fx.origem.y - 26.0 - movimento::sai(u) * 34.0);
+            f.fill(&Path::circle(p, 11.5), tema::alfa(tema::CHAO, 0.74 * fade));
+            f.stroke(
+                &Path::circle(p, 11.5),
+                Stroke::default()
+                    .with_color(tema::alfa(fx.cor, 0.9 * fade))
+                    .with_width(1.4),
+            );
+            crate::enfeites::desenhar_simbolo_reacao(f, p, 5.6, fx.tipo, tema::alfa(fx.cor, fade));
+        }
+    }
+}
+
 #[cfg(test)]
 mod testes {
     use super::*;
@@ -2685,6 +2895,7 @@ mod testes {
                         sua: false,
                         assistindo: false,
                         vendo: Vec::new(),
+                        vu: 0.0,
                     }],
                 })
                 .collect(),
@@ -2695,6 +2906,8 @@ mod testes {
             reduzir,
             pausado: false,
             fps: 60.0,
+            reacoes: Vec::new(),
+            troca_tela: None,
         }
     }
 
@@ -2869,6 +3082,7 @@ mod testes {
             sua: true,
             assistindo: false,
             vendo: Vec::new(),
+            vu: 0.0,
         });
         p.passo(&g, tamanho, None, false, None, 1.0 / 60.0);
         assert_eq!(p.formando.len(), 1);

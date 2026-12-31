@@ -15,6 +15,7 @@
 //! Tudo roda em tokio (o app chama dentro de um runtime).
 
 pub mod api;
+pub mod atualizacao;
 pub mod cliente;
 pub mod emissor;
 pub mod espectador;

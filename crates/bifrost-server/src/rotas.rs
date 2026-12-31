@@ -1,9 +1,10 @@
 //! Planejamento de rotas de mídia.
 //!
-//! Fica atrás de [`PlanejadorRotas`] porque a árvore de espectadores
-//! (`bifrost_core::arvore`) está sendo escrita à parte; quando ela existir,
-//! basta uma implementação nova desta trait que a use.
+//! - [`PlanejadorSimples`]: primeiros N direto do emissor, resto pelo repasse.
+//! - [`PlanejadorArvore`]: usa [`bifrost_core::arvore::Arvore`] para cascatear P2P por
+//!   espectadores nativos que aceitam ajudar antes de recorrer ao repasse.
 
+use bifrost_core::arvore::{Arvore, Config as ConfigArvore, Espectador as NoArvore};
 use bifrost_core::proto::{PeerId, Rota};
 
 /// O que o servidor sabe de um espectador na hora de planejar.
@@ -43,7 +44,7 @@ pub trait PlanejadorRotas: Send + Sync {
     }
 }
 
-/// Regra provisória: os primeiros `max_diretos` espectadores recebem direto
+/// Regra simples: os primeiros `max_diretos` espectadores recebem direto
 /// do emissor; o resto vai pelo repasse.
 #[derive(Debug, Clone, Copy)]
 pub struct PlanejadorSimples {
@@ -76,6 +77,80 @@ impl PlanejadorRotas for PlanejadorSimples {
     }
 }
 
+/// Planejador em árvore usando [`bifrost_core::arvore::Arvore`]:
+/// preenche primeiro os `max_diretos` filhos do emissor; depois, se houver espectadores
+/// nativos que aceitam ajudar (`ajuda_transmitir`) com banda livre, cascateia por eles
+/// (`Rota::Arvore { pai }`); só quando a árvore enche usa o repasse (`Rota::Repasse`).
+#[derive(Debug, Clone, Copy)]
+pub struct PlanejadorArvore {
+    pub max_diretos: u32,
+    pub bitrate_kbps: u32,
+    pub upload_emissor_kbps: u32,
+}
+
+impl Default for PlanejadorArvore {
+    fn default() -> Self {
+        Self {
+            max_diretos: 4,
+            bitrate_kbps: 6_000,
+            // Com 70 % de uso e 6 Mbps, 36 Mbps liberam exatamente 4 filhos diretos.
+            upload_emissor_kbps: 36_000,
+        }
+    }
+}
+
+impl PlanejadorArvore {
+    fn planejar_com(&self, emissor: PeerId, outros: &[InfoEspectador], novo: &InfoEspectador) -> Plano {
+        let cfg = ConfigArvore {
+            fan_out_max: self.max_diretos.max(1),
+            uso_upload_pct: 70,
+            fan_out_navegador: 0,
+        };
+        let mut arvore = Arvore::nova(
+            emissor,
+            self.upload_emissor_kbps,
+            self.bitrate_kbps,
+            cfg,
+        );
+        for o in outros {
+            arvore.entrar(NoArvore {
+                id: o.id,
+                upload_kbps: o.upload_kbps,
+                ajuda_transmitir: o.ajuda_transmitir,
+                nativo: o.nativo,
+            });
+        }
+        arvore.entrar(NoArvore {
+            id: novo.id,
+            upload_kbps: novo.upload_kbps,
+            ajuda_transmitir: novo.ajuda_transmitir,
+            nativo: novo.nativo,
+        });
+        match arvore.rota(novo.id) {
+            Some((rota, reserva)) => Plano { rota, reserva },
+            None => Plano {
+                rota: Rota::Repasse,
+                reserva: Some(Rota::Reserva),
+            },
+        }
+    }
+}
+
+impl PlanejadorRotas for PlanejadorArvore {
+    fn planejar(&self, outros: &[InfoEspectador], novo: &InfoEspectador) -> Plano {
+        self.planejar_com(0, outros, novo)
+    }
+
+    fn planejar_para(
+        &self,
+        emissor: PeerId,
+        outros: &[InfoEspectador],
+        novo: &InfoEspectador,
+    ) -> Plano {
+        self.planejar_com(emissor, outros, novo)
+    }
+}
+
 #[cfg(test)]
 mod testes {
     use super::*;
@@ -103,6 +178,35 @@ mod testes {
                 assert_eq!(plano.rota, Rota::Repasse);
             }
             sala.push(esp(i, Some(plano.rota)));
+        }
+    }
+
+    #[test]
+    fn arvore_cascateia_para_nativos_que_ajudam() {
+        let p = PlanejadorArvore::default();
+        let mut sala = Vec::new();
+        for i in 1..=6 {
+            let novo = InfoEspectador {
+                id: i,
+                rota: None,
+                upload_kbps: Some(25_000),
+                ajuda_transmitir: true,
+                nativo: true,
+            };
+            let plano = p.planejar_para(99, &sala, &novo);
+            if i <= 4 {
+                assert_eq!(plano.rota, Rota::Direto, "peer {i}");
+            } else {
+                assert!(
+                    matches!(plano.rota, Rota::Arvore { pai } if (1..=4).contains(&pai)),
+                    "peer {i} deveria entrar na árvore, veio {:?}",
+                    plano.rota
+                );
+            }
+            sala.push(InfoEspectador {
+                rota: Some(plano.rota),
+                ..novo
+            });
         }
     }
 }

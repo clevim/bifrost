@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 
 use bifrost_core::proto::{DoCliente, DoServidor, Papel, PeerId, Rota};
 use bifrost_media::receptor::{ConfigReceptor, Receptor};
+use bifrost_media::{ConfigTransmissor, EventoTransmissor, Transmissor};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -98,6 +99,21 @@ pub enum EventoEspectador {
     Caiu {
         motivo: String,
     },
+    /// Alguém apontou um ponto (`x`, `y` em `0..=1`) na tela de `emissor`.
+    PingTela {
+        emissor: PeerId,
+        de: PeerId,
+        nome: String,
+        x: f32,
+        y: f32,
+    },
+    /// Reação enviada por alguém na sala.
+    Reacao {
+        de: PeerId,
+        nome: String,
+        alvo: Option<PeerId>,
+        tipo: u8,
+    },
     /// O espectador terminou (saiu, recusado ou sem reconexão).
     Encerrado,
 }
@@ -144,6 +160,15 @@ enum Comando {
     Parar {
         emissor: PeerId,
         token: u64,
+    },
+    PingTela {
+        emissor: PeerId,
+        x: f32,
+        y: f32,
+    },
+    Reacao {
+        alvo: Option<PeerId>,
+        tipo: u8,
     },
 }
 
@@ -240,6 +265,16 @@ impl Espectador {
             token,
             cmd: self.cmd.clone(),
         })
+    }
+
+    /// Aponta um ponto (`x`, `y` em `0.0..=1.0`) sobre a transmissão de `emissor`.
+    pub fn ping_tela(&self, emissor: PeerId, x: f32, y: f32) {
+        let _ = self.cmd.send(Comando::PingTela { emissor, x, y });
+    }
+
+    /// Envia uma reação (`0..=4`) para a sala (opcionalmente direcionada a uma transmissão).
+    pub fn reacao(&self, alvo: Option<PeerId>, tipo: u8) {
+        let _ = self.cmd.send(Comando::Reacao { alvo, tipo });
     }
 
     /// Sai da sala educadamente (`sair` + Close) e espera a tarefa terminar (até 3 s).
@@ -392,7 +427,22 @@ fn comando_fora(c: Comando, abertas: &mut HashMap<PeerId, Aberta>) {
                 abertas.remove(&emissor);
             }
         }
-        Comando::Sair => {}
+        Comando::Sair | Comando::PingTela { .. } | Comando::Reacao { .. } => {}
+    }
+}
+
+/// Repasse P2P na árvore: quando este espectador recebe `filhos` do servidor, espelha os
+/// pacotes codificados do `Receptor` direto para um `Transmissor` (sem recodificar).
+struct RepasseArvore {
+    emissor: PeerId,
+    receptor: Arc<Receptor>,
+    transmissor: Arc<Transmissor>,
+    eventos: flume::Receiver<EventoTransmissor>,
+}
+
+impl Drop for RepasseArvore {
+    fn drop(&mut self) {
+        self.receptor.repassar(None);
     }
 }
 
@@ -425,6 +475,8 @@ async fn sessao(
     avisar(tx, EventoEspectador::NaSala { voce, stun });
 
     let mut rotas: HashMap<PeerId, Rota> = HashMap::new();
+    let mut filhos_arvore: HashSet<PeerId> = HashSet::new();
+    let mut arvore: Option<RepasseArvore> = None;
     let mut ping = tokio::time::interval(PING);
     ping.tick().await;
     let mut vigia = tokio::time::interval(VIGIA);
@@ -442,7 +494,17 @@ async fn sessao(
                     DoServidor::Entrou { quem, nome, papel } => {
                         avisar(tx, EventoEspectador::Entrou { quem, nome, papel });
                     }
-                    DoServidor::Saiu { quem } => avisar(tx, EventoEspectador::Saiu { quem }),
+                    DoServidor::Saiu { quem } => {
+                        if filhos_arvore.remove(&quem) {
+                            if let Some(ar) = &arvore {
+                                ar.transmissor.remover(quem);
+                            }
+                            if filhos_arvore.is_empty() {
+                                arvore = None;
+                            }
+                        }
+                        avisar(tx, EventoEspectador::Saiu { quem });
+                    }
                     DoServidor::NoAr {
                         emissor,
                         nome,
@@ -474,6 +536,9 @@ async fn sessao(
                     DoServidor::ForaDoAr { emissor } => {
                         fora_do_ar(visto, tx, emissor);
                         rotas.remove(&emissor);
+                        if arvore.as_ref().is_some_and(|ar| ar.emissor == emissor) {
+                            arvore = None;
+                        }
                         if let Some(a) = abertas.get_mut(&emissor) {
                             a.refazer_em = None;
                             a.alvo = None;
@@ -498,10 +563,20 @@ async fn sessao(
                             }
                         }
                     }
+                    DoServidor::Filhos { filhos } => {
+                        let novos: HashSet<PeerId> = filhos.into_iter().collect();
+                        if let Some(ar) = &arvore {
+                            for p in filhos_arvore.difference(&novos) {
+                                ar.transmissor.remover(*p);
+                            }
+                        }
+                        filhos_arvore = novos;
+                        if filhos_arvore.is_empty() {
+                            arvore = None;
+                        }
+                    }
                     DoServidor::Sdp { de, sdp } => {
-                        let alvo = abertas.iter_mut().find(|(e, a)| {
-                            a.alvo == Some(de) && (de.is_none() || de == Some(**e))
-                        });
+                        let alvo = abertas.iter_mut().find(|(_, a)| a.alvo == Some(de));
                         if let Some((e, a)) = alvo {
                             if a.respondida {
                                 continue;
@@ -513,15 +588,98 @@ async fn sessao(
                                     a.refazer_em = Some(Instant::now() + REFAZER);
                                 }
                             }
+                        } else if let Some(filho) = de.filter(|p| filhos_arvore.contains(p)) {
+                            // Oferta de um filho da árvore P2P: repassa a transmissão aberta.
+                            if arvore.is_none() {
+                                if let Some((&em, a)) = abertas.iter().next() {
+                                    let (tx_q, rx_q) = flume::bounded(512);
+                                    let stun_lista = visto
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .stun
+                                        .clone();
+                                    if let Ok(tr) = Transmissor::iniciar(
+                                        ConfigTransmissor {
+                                            stun: stun_lista,
+                                            bwe: false,
+                                            max_espectadores: 4,
+                                            ..Default::default()
+                                        },
+                                        rx_q,
+                                        a.receptor.controle(),
+                                    ) {
+                                        a.receptor.repassar(Some(tx_q));
+                                        let eventos = tr.eventos();
+                                        arvore = Some(RepasseArvore {
+                                            emissor: em,
+                                            receptor: a.receptor.clone(),
+                                            transmissor: Arc::new(tr),
+                                            eventos,
+                                        });
+                                        log::info!("árvore: repassando emissor {em} para filhos P2P");
+                                    }
+                                }
+                            }
+                            if let Some(ar) = &arvore {
+                                match ar.transmissor.aceitar_oferta_async(filho, &sdp).await {
+                                    Ok(answer) => saida.push(DoCliente::Sdp {
+                                        para: Some(filho),
+                                        sdp: answer,
+                                    }),
+                                    Err(err) => {
+                                        log::warn!("árvore: oferta de {filho} recusada: {err}");
+                                    }
+                                }
+                            }
                         }
                     }
                     DoServidor::Candidato { de, candidato } => {
-                        if let Some((_, a)) = abertas.iter().find(|(e, a)| {
-                            a.alvo == Some(de) && (de.is_none() || de == Some(**e))
-                        }) {
+                        if let Some((_, a)) = abertas.iter().find(|(_, a)| a.alvo == Some(de)) {
                             a.receptor.candidato_remoto(&candidato);
+                        } else if let (Some(filho), Some(ar)) =
+                            (de.filter(|p| filhos_arvore.contains(p)), &arvore)
+                        {
+                            ar.transmissor.candidato_remoto(filho, &candidato);
                         }
                     }
+                    DoServidor::PedirChave { .. } => {
+                        if let Some(ar) = &arvore {
+                            ar.receptor.pedir_chave();
+                            saida.push(DoCliente::PedirChaveDe {
+                                emissor: ar.emissor,
+                            });
+                        }
+                    }
+                    DoServidor::PingTela {
+                        emissor,
+                        de,
+                        nome,
+                        x,
+                        y,
+                    } => avisar(
+                        tx,
+                        EventoEspectador::PingTela {
+                            emissor,
+                            de,
+                            nome,
+                            x,
+                            y,
+                        },
+                    ),
+                    DoServidor::Reacao {
+                        de,
+                        nome,
+                        alvo,
+                        tipo,
+                    } => avisar(
+                        tx,
+                        EventoEspectador::Reacao {
+                            de,
+                            nome,
+                            alvo,
+                            tipo,
+                        },
+                    ),
                     DoServidor::Recusado { motivo } => {
                         // Já na sala (ex.: repasse indisponível): refaz mais tarde.
                         log::warn!("espectador: servidor avisou: {motivo}");
@@ -531,10 +689,7 @@ async fn sessao(
                             }
                         }
                     }
-                    DoServidor::Bemvindo { .. }
-                    | DoServidor::Filhos { .. }
-                    | DoServidor::PedirChave { .. }
-                    | DoServidor::Pong => {}
+                    DoServidor::Bemvindo { .. } | DoServidor::Pong => {}
                 }
             }
             c = cmd.recv() => match c {
@@ -556,13 +711,34 @@ async fn sessao(
                 Some(Comando::Parar { emissor, token }) => {
                     if abertas.get(&emissor).is_some_and(|a| a.token == token) {
                         abertas.remove(&emissor);
+                        if arvore.as_ref().is_some_and(|ar| ar.emissor == emissor) {
+                            arvore = None;
+                        }
                     }
+                }
+                Some(Comando::PingTela { emissor, x, y }) => {
+                    saida.push(DoCliente::PingTela { emissor, x, y });
+                }
+                Some(Comando::Reacao { alvo, tipo }) => {
+                    saida.push(DoCliente::Reacao { alvo, tipo });
                 }
             },
             _ = vigia.tick() => {
                 let no_ar = visto.lock().unwrap_or_else(|e| e.into_inner()).no_ar.clone();
                 for (e, a) in abertas.iter_mut() {
                     vigiar(*e, a, no_ar.contains_key(e), rotas.get(e).copied(), &mut saida);
+                }
+                if let Some(ar) = &arvore {
+                    while let Ok(ev) = ar.eventos.try_recv() {
+                        if let EventoTransmissor::CandidatoLocal { peer, candidato } = ev {
+                            if filhos_arvore.contains(&peer) {
+                                saida.push(DoCliente::Candidato {
+                                    para: Some(peer),
+                                    candidato,
+                                });
+                            }
+                        }
+                    }
                 }
             }
             _ = ping.tick() => saida.push(DoCliente::Ping),
@@ -593,12 +769,12 @@ fn fora_do_ar(visto: &Mutex<Visto>, tx: &flume::Sender<EventoEspectador>, emisso
     }
 }
 
-/// Para onde mandar a oferta: o próprio emissor (direto, ou rota ainda desconhecida)
-/// ou o repasse (`None`).
+/// Para onde mandar a oferta: o próprio emissor, um pai da árvore P2P ou o repasse (`None`).
 fn alvo_da_rota(emissor: PeerId, rota: Option<Rota>) -> Option<Option<PeerId>> {
     match rota {
         Some(Rota::Repasse) => Some(None),
-        // Árvore e reserva ainda não existem do lado do app: tenta direto.
+        Some(Rota::Arvore { pai }) => Some(Some(pai)),
+        // Reserva (WS) ainda não existe do lado do app: tenta direto.
         _ => Some(Some(emissor)),
     }
 }

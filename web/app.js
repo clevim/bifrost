@@ -28,7 +28,16 @@
     destaque: '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg>',
     solo: '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3"/></svg>',
     tela: '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 3H4a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-3M8 21h8m-4-4v4M17 8l5-5m-5 0h5v5"/></svg>',
+    faisca: '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2z"/></svg>',
   };
+
+  const REACOES = [
+    { tipo: 0, nome: "Fogo", simbolo: "🔥", cor: CORES[0] },
+    { tipo: 1, nome: "Brilho", simbolo: "✦", cor: CORES[1] },
+    { tipo: 2, nome: "Boa", simbolo: "✓", cor: CORES[2] },
+    { tipo: 3, nome: "Raio", simbolo: "⚡", cor: CORES[3] },
+    { tipo: 4, nome: "Amei", simbolo: "♥", cor: CORES[4] },
+  ];
 
   // ---------- Estado ----------
   const est = {
@@ -269,6 +278,7 @@
     const doHash = new URLSearchParams(location.hash.slice(1)).get("c");
     const daBusca = new URLSearchParams(location.search).get("c");
     const nomeLink = new URLSearchParams(location.hash.slice(1)).get("n");
+    const soWeb = new URLSearchParams(location.search).has("web");
     let convite = conviteValido(doHash) ? doHash : conviteValido(daBusca) ? daBusca : null;
     const sala = salaCaminho || (convite ? salaDoConvite(convite) : null);
     if (convite && sala) {
@@ -279,7 +289,7 @@
       try { convite = sessionStorage.getItem("bifrost.convite." + sala); } catch (_) {}
       if (!conviteValido(convite)) convite = null;
     }
-    return { sala, convite, nomeLink };
+    return { sala, convite, nomeLink, soWeb };
   }
 
   // ---------- WebSocket ----------
@@ -442,9 +452,43 @@
         if (t) candidatoRemoto(t, m.candidato);
         break;
       }
+      case "ping_tela": {
+        const t = est.telas.get(m.emissor);
+        if (t && typeof m.x === "number" && typeof m.y === "number") {
+          mostrarPing(t, m.de, String(m.nome || ""), m.x, m.y);
+        }
+        break;
+      }
+      case "reacao": {
+        const t = m.alvo != null ? est.telas.get(m.alvo) : [...est.telas.values()][0];
+        if (t) mostrarReacao(t, String(m.nome || ""), Number(m.tipo || 0));
+        break;
+      }
       default:
         break;
     }
+  }
+
+  /** Desenha um ping expansivo na cor de quem apontou sobre o vídeo. */
+  function mostrarPing(t, de, nome, x, y) {
+    const p = el("div", "ping-tela");
+    p.style.left = `${Math.max(0, Math.min(1, x)) * 100}%`;
+    p.style.top = `${Math.max(0, Math.min(1, y)) * 100}%`;
+    p.style.setProperty("--cor", cor(de));
+    p.append(el("span", "ping-anel"), el("span", "ping-ponto"), el("span", "ping-nome", nome));
+    t.fx.append(p);
+    setTimeout(() => p.remove(), 2200);
+  }
+
+  /** Sobe uma reação flutuante no canto direito do vídeo. */
+  function mostrarReacao(t, nome, tipo) {
+    const info = REACOES[tipo] || REACOES[0];
+    const r = el("div", "reacao-flutuante");
+    r.style.setProperty("--cor", info.cor);
+    r.style.setProperty("--dx", `${(Math.random() - 0.5) * 44}px`);
+    r.append(el("span", "reacao-bolha", info.simbolo), el("small", "", nome));
+    t.fx.append(r);
+    setTimeout(() => r.remove(), 2600);
   }
 
   /** A tela que espera resposta de `de` (`null` = repasse). */
@@ -489,15 +533,38 @@
     ctl.append(bMudo, vol, bSolo);
     const bDest = botao("ic bdest", "Destacar", ICONE.destaque, "Destacar (as outras vão para o lado)");
     bDest.setAttribute("aria-pressed", "false");
+    const bReagir = el("span", "reacoes");
+    for (const r of REACOES) {
+      const br = el("button", "ic breacao", r.simbolo);
+      br.type = "button";
+      br.style.setProperty("--cor", r.cor);
+      br.title = `${r.nome} (enviar reação)`;
+      br.setAttribute("aria-label", r.nome);
+      br.addEventListener("click", () => enviar({ t: "reacao", alvo: emissor, tipo: r.tipo }));
+      bReagir.append(br);
+    }
     const bCheia = botao("ic cheia", "Tela cheia", ICONE.cheia);
     const bX = botao("ic x", "Fechar", ICONE.x);
-    barra.append(el("b", "", nome), med, ctl, bDest, bCheia, bX);
+    barra.append(el("b", "", nome), med, ctl, bReagir, bDest, bCheia, bX);
+    const fx = el("div", "fx-tile");
+    fx.setAttribute("aria-hidden", "true");
     const vu = el("div", "vu");
     vu.setAttribute("aria-hidden", "true");
     const vuI = el("i");
     vu.append(vuI);
-    tile.append(video, mic, espera, barra, vu);
-    Object.assign(t, { el: tile, video, mic, med, ctl, bMudo, vol, bDest, vuI, textoEspera: caixa.querySelector("p") });
+    tile.append(video, mic, fx, espera, barra, vu);
+    Object.assign(t, { el: tile, video, mic, fx, med, ctl, bMudo, vol, bDest, vuI, textoEspera: caixa.querySelector("p") });
+
+    // Clique direito sobre o vídeo envia um ping de partículas naquela coordenada.
+    tile.addEventListener("contextmenu", (ev) => {
+      if (ev.target.closest(".barra")) return;
+      ev.preventDefault();
+      const rect = tile.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const x = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+      const y = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
+      enviar({ t: "ping_tela", emissor, x, y });
+    });
 
     bMudo.addEventListener("click", () => somDaTela(t, { mudo: !t.mudo }));
     vol.addEventListener("input", () => somDaTela(t, { volume: Number(vol.value) / 100, mudo: false }));
@@ -880,12 +947,29 @@
   }
 
   function iniciar() {
-    const { sala, convite, nomeLink } = lerDoEndereco();
+    const { sala, convite, nomeLink, soWeb } = lerDoEndereco();
     est.sala = sala;
     est.convite = convite;
     if (convite && sala) {
       $("bloco-convite").hidden = true;
       $("entrada-sala").textContent = "Você foi convidado. Digite o seu nome para assistir.";
+      const linkCompleto = `${location.origin}/sala/${sala}#c=${convite}`;
+      const linkApp = `bifrost://entrar?url=${encodeURIComponent(linkCompleto)}`;
+      const blocoApp = $("abrir-app-bloco");
+      const btnApp = $("botao-abrir-app");
+      if (blocoApp && btnApp) {
+        btnApp.href = linkApp;
+        blocoApp.hidden = false;
+      }
+      if (!nomeLink && !soWeb) {
+        const chave = `bifrost.abriu_app.${sala}.${convite.slice(-8)}`;
+        let jaTentou = false;
+        try { jaTentou = Boolean(sessionStorage.getItem(chave)); } catch (_) {}
+        if (!jaTentou) {
+          try { sessionStorage.setItem(chave, "1"); } catch (_) {}
+          setTimeout(() => { location.href = linkApp; }, 120);
+        }
+      }
     }
     try { $("campo-nome").value = localStorage.getItem("bifrost.nome") || ""; } catch (_) {}
     $("form-entrada").addEventListener("submit", entrar);

@@ -66,10 +66,19 @@ fn view_janela_solta<'a>(app: &'a App, wid: window::Id) -> El<'a> {
                 .into(),
         },
     };
+    let transparente = j.opacidade < 0.99;
+    let estilo = if transparente {
+        |_: &iced::Theme| container::Style {
+            background: Some(Color::TRANSPARENT.into()),
+            ..Default::default()
+        }
+    } else {
+        tema::palco
+    };
     container(corpo)
         .width(Fill)
         .height(Fill)
-        .style(tema::palco)
+        .style(estilo)
         .into()
 }
 
@@ -287,6 +296,33 @@ fn entrada<'a>(app: &'a App, e: &'a Entrada) -> El<'a> {
         form = form.push(caixa_aviso(err, true));
     }
 
+    if let Some(a) = &app.atualizacao {
+        let rotulo_up = if app.atualizando {
+            format!("Atualizando para v{}…", a.versao)
+        } else if a.automatica() {
+            format!("Atualizar para v{}", a.versao)
+        } else {
+            format!("Nova versão v{} disponível", a.versao)
+        };
+        form = form.push(
+            button(
+                row![
+                    icone(&icones::BAIXAR, 15.0, tema::OK),
+                    text(rotulo_up)
+                        .size(13.5)
+                        .font(tema::FONTE_600)
+                        .color(tema::OK),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .width(Fill)
+            .padding([9, 12])
+            .style(tema::pilula(true, tema::OK))
+            .on_press_maybe((!app.atualizando).then_some(Message::AtualizarApp)),
+        );
+    }
+
     let botoes = row![
         button(
             text(if e.ocupado { "Entrando…" } else { "Entrar" })
@@ -372,6 +408,13 @@ fn entrada<'a>(app: &'a App, e: &'a Entrada) -> El<'a> {
         );
     }
     form = form.push(access);
+    form = form.push(
+        text(format!("v{}", crate::atualizar::VERSAO_ATUAL))
+            .size(11.5)
+            .color(tema::APAGADO)
+            .width(Fill)
+            .align_x(Alignment::Center),
+    );
 
     let cartao = container(form)
         .padding(Padding::from([26, 28]))
@@ -544,6 +587,33 @@ fn cabecalho<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
     .spacing(10)
     .align_y(Alignment::Center);
 
+    if let Some(a) = &app.atualizacao {
+        let rotulo_up = if app.atualizando {
+            "Atualizando…".to_string()
+        } else if a.automatica() {
+            format!("v{} · Atualizar", a.versao)
+        } else {
+            format!("v{} disponível", a.versao)
+        };
+        barra = barra.push(
+            button(
+                row![
+                    icone(&icones::BAIXAR, 14.0, tema::OK),
+                    text(rotulo_up)
+                        .size(12.5)
+                        .font(tema::FONTE_600)
+                        .color(tema::OK)
+                        .wrapping(text::Wrapping::None),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            )
+            .padding([5, 10])
+            .style(tema::pilula(true, tema::OK))
+            .on_press_maybe((!app.atualizando).then_some(Message::AtualizarApp)),
+        );
+    }
+
     if tem_videos {
         barra = barra.push(pilula_acao(
             if s.ver_grafo {
@@ -682,6 +752,15 @@ fn painel_ajustes<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
         ),
     };
     secao_tx = secao_tx.push(btn_tela);
+    if no_ar_tela {
+        secao_tx = secao_tx.push(botao_largo(
+            &icones::TROCAR,
+            "Trocar tela / janela",
+            tema::FOCO,
+            tema::botao,
+            Some(Message::TrocarTela),
+        ));
+    }
     secao_tx = secao_tx.push(btn_cam);
 
     // Prévia própria (só para você): olho aberto/fechado + Tela / Câmera
@@ -1154,7 +1233,7 @@ fn ao_vivo_compacto<'a>(s: &'a Sala) -> El<'a> {
     c.into()
 }
 
-fn na_sala_compacto<'a>(_app: &'a App, s: &'a Sala) -> El<'a> {
+fn na_sala_compacto<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
     let gente = s.gente();
     let mut c = column![rotulo(format!("Na sala ({})", gente.len()))].spacing(6);
     for (id, p) in gente {
@@ -1219,6 +1298,46 @@ fn na_sala_compacto<'a>(_app: &'a App, s: &'a Sala) -> El<'a> {
             }
         }
         c = c.push(container(linha).padding([3, 4]).width(Fill));
+    }
+    if s.pode_transmitir() {
+        let copiado_emissor = s
+            .link_emissor_copiado
+            .is_some_and(|t| movimento::decorrido(t, app.agora) < 2.0);
+        c = c.push(
+            button(
+                row![
+                    icone(
+                        if copiado_emissor {
+                            &icones::CHECK
+                        } else {
+                            &icones::TELA
+                        },
+                        15.0,
+                        if copiado_emissor {
+                            tema::OK
+                        } else {
+                            tema::FOCO
+                        },
+                    ),
+                    text(if copiado_emissor {
+                        "Link de co-transmissão copiado"
+                    } else {
+                        "Convidar para transmitir"
+                    })
+                    .size(13.5)
+                    .font(tema::FONTE_600),
+                ]
+                .spacing(7)
+                .align_y(Alignment::Center),
+            )
+            .width(Fill)
+            .padding([8, 10])
+            .style(tema::pilula(
+                copiado_emissor,
+                if copiado_emissor { tema::OK } else { tema::FOCO },
+            ))
+            .on_press(Message::ConvidarEmissor),
+        );
     }
     c = c.push(
         button(
@@ -1318,6 +1437,12 @@ fn palco_grafo<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
                     sua: false,
                     assistindo: s.assistindo(e),
                     vendo: Vec::new(),
+                    vu: s
+                        .tiles
+                        .iter()
+                        .find(|tile| tile.emissor == e && !tile.mudo)
+                        .map(|tile| tile.nivel)
+                        .unwrap_or(0.0),
                 })
                 .collect();
             if voce {
@@ -1337,6 +1462,11 @@ fn palco_grafo<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
                             .iter()
                             .filter_map(|q| ids.iter().position(|i| i == q))
                             .collect(),
+                        vu: if app.cfg.transmissao.silenciado {
+                            0.0
+                        } else {
+                            s.eu.vu
+                        },
                     });
                 }
                 if s.eu.camera.no_ar() {
@@ -1355,6 +1485,7 @@ fn palco_grafo<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
                             .iter()
                             .filter_map(|q| ids.iter().position(|i| i == q))
                             .collect(),
+                        vu: 0.0,
                     });
                 }
             }
@@ -1384,6 +1515,17 @@ fn palco_grafo<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
         ajustes_abertos: s.ajustes_abertos,
     };
     let pausado = app.minimizada;
+    let reacoes: Vec<grafo::ReacaoGrafo> = s
+        .reacoes
+        .iter()
+        .map(|r| grafo::ReacaoGrafo {
+            id: r.id,
+            de: r.de,
+            alvo: r.alvo,
+            tipo: r.tipo,
+            cor: r.cor,
+        })
+        .collect();
     let g = Grafo {
         nos,
         titulo,
@@ -1393,12 +1535,34 @@ fn palco_grafo<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
         reduzir: app.reduzir,
         pausado,
         fps: if s.eu.no_ar() { 30.0 } else { 60.0 },
+        reacoes,
+        troca_tela: s.ultima_troca_tela,
     };
 
     let mut camadas = stack![
         particulas_fundo(app, pausado, s.eu.no_ar()),
         canvas(g).width(Fill).height(Fill),
     ];
+
+    // Barra discreta de reações no canto inferior direito do grafo
+    if s.con == Conexao::NaSala {
+        let alvo_padrao = s
+            .outras()
+            .next()
+            .map(|(e, _)| *e)
+            .or(s.eu.tela.meu_emissor);
+        let barra_reacoes = container(botoes_reacao(alvo_padrao))
+            .padding([5, 8])
+            .style(tema::barra_flutuante);
+        camadas = camadas.push(
+            column![
+                space::vertical(),
+                row![space::horizontal(), barra_reacoes].padding(14),
+            ]
+            .width(Fill)
+            .height(Fill),
+        );
+    }
 
     // Faixa discreta embaixo só quando há algo abrindo ou janelas soltas ativas.
     let status_abrindo: Option<(Fonte, &'static str)> =
@@ -1503,20 +1667,27 @@ fn dock_inferior<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
     .align_y(Alignment::Center);
 
     if s.eu.tela.no_ar() {
-        r = r.push(botao_icone(
-            if tx.silenciado {
-                &icones::MUDO
-            } else {
-                &icones::SOM
-            },
-            if tx.silenciado {
-                "Voltar som da tela"
-            } else {
-                "Silenciar som da tela"
-            },
-            tx.silenciado,
-            Message::Silenciar,
-        ));
+        r = r
+            .push(botao_icone(
+                &icones::TROCAR,
+                "Trocar tela / janela sem derrubar a live",
+                false,
+                Message::TrocarTela,
+            ))
+            .push(botao_icone(
+                if tx.silenciado {
+                    &icones::MUDO
+                } else {
+                    &icones::SOM
+                },
+                if tx.silenciado {
+                    "Voltar som da tela"
+                } else {
+                    "Silenciar som da tela"
+                },
+                tx.silenciado,
+                Message::Silenciar,
+            ));
     }
 
     // Separador e pílulas das transmissões ao vivo dos outros (1 clique abre/fecha)
@@ -1544,10 +1715,49 @@ fn dock_inferior<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
         }
     }
 
+    if s.con == Conexao::NaSala {
+        let alvo_reacao = match s.destaque {
+            Some(AlvoTile::Remoto(e)) => Some(e),
+            Some(AlvoTile::Propria(Fonte::Tela)) => s.eu.tela.meu_emissor,
+            Some(AlvoTile::Propria(Fonte::Camera)) => s.eu.camera.meu_emissor,
+            None => s
+                .tiles
+                .first()
+                .map(|t| t.emissor)
+                .or(s.eu.tela.meu_emissor),
+        };
+        r = r
+            .push(container(space().width(1).height(18)).style(tema::linha))
+            .push(botoes_reacao(alvo_reacao));
+    }
+
     container(r)
         .padding([6, 10])
         .style(tema::barra_flutuante)
         .into()
+}
+
+/// Cinco botões compactos de reação nas cores da aurora (atalhos 1..5).
+fn botoes_reacao(alvo: Option<motor::PeerId>) -> El<'static> {
+    let mut r = row![].spacing(4).align_y(Alignment::Center);
+    for tipo in 0u8..5 {
+        let (nome, cor) = sala::estilo_reacao(tipo);
+        let b = button(icone(&icones::FAISCA, 13.0, cor))
+            .padding(5)
+            .style(tema::botao_icone(false))
+            .on_press(Message::EnviarReacao(alvo, tipo));
+        r = r.push(
+            tooltip(
+                b,
+                container(text(format!("{nome} ({})", tipo + 1)).size(12))
+                    .padding([3, 7])
+                    .style(tema::dica),
+                tooltip::Position::Top,
+            )
+            .gap(5),
+        );
+    }
+    r.into()
 }
 
 // ---------------------------------------------------------------- layout adaptativo (prioridade para telas + tira de câmeras)
@@ -1789,7 +1999,7 @@ fn grade_itens<'a>(
 
 // ---------------------------------------------------------------- tiles (palco, tira, tela cheia e janela solta)
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum ModoTile {
     Palco,
     Tira,
@@ -1811,9 +2021,9 @@ fn tile_proprio<'a>(
     let alvo = AlvoTile::Propria(fonte);
     let compacto = modo == ModoTile::Tira;
     let nome = if v.camera { "Sua câmera" } else { "Sua tela" };
-    let pausado = match modo {
-        ModoTile::Solta(_, j) => j.minimizada,
-        _ => app.minimizada,
+    let (pausado, opacidade) = match modo {
+        ModoTile::Solta(_, j) => (j.minimizada, j.opacidade),
+        _ => (app.minimizada, 1.0),
     };
     let imagem = shader(video::Tela {
         painel: v.painel,
@@ -1821,6 +2031,7 @@ fn tile_proprio<'a>(
         espelhar: v.camera,
         reduzir: app.reduzir,
         pausado,
+        opacidade,
     })
     .width(Fill)
     .height(Fill);
@@ -1828,7 +2039,28 @@ fn tile_proprio<'a>(
     let mut controles = row![].spacing(2).align_y(Alignment::Center);
     match modo {
         ModoTile::Solta(wid, j) => {
+            let pct = (j.opacidade * 100.0).round() as u32;
             controles = controles
+                .push(botao_icone(
+                    &icones::OPACIDADE,
+                    if pct < 100 {
+                        "Alternar opacidade do PiP"
+                    } else {
+                        "Deixar janela semi-transparente (PiP)"
+                    },
+                    j.opacidade < 0.99,
+                    Message::OpacidadeJanela(wid),
+                ))
+                .push(botao_icone(
+                    &icones::MOLDURA,
+                    if j.moldura_limpa {
+                        "Mostrar borda da janela"
+                    } else {
+                        "Moldura limpa (sem barra; arraste pelo vídeo)"
+                    },
+                    j.moldura_limpa,
+                    Message::MolduraJanela(wid),
+                ))
                 .push(botao_icone(
                     &icones::FIXAR,
                     if j.fixa {
@@ -1978,9 +2210,9 @@ fn tile_remoto<'a>(app: &'a App, s: &'a Sala, t: &'a Tile, modo: ModoTile) -> El
     let e = t.emissor;
     let alvo = AlvoTile::Remoto(e);
     let compacto = modo == ModoTile::Tira;
-    let pausado = match modo {
-        ModoTile::Solta(_, j) => j.minimizada,
-        _ => app.minimizada,
+    let (pausado, opacidade) = match modo {
+        ModoTile::Solta(_, j) => (j.minimizada, j.opacidade),
+        _ => (app.minimizada, 1.0),
     };
     let imagem = shader(video::Tela {
         painel: t.painel.clone(),
@@ -1988,6 +2220,7 @@ fn tile_remoto<'a>(app: &'a App, s: &'a Sala, t: &'a Tile, modo: ModoTile) -> El
         espelhar: false,
         reduzir: app.reduzir,
         pausado,
+        opacidade,
     })
     .width(Fill)
     .height(Fill);
@@ -2022,6 +2255,26 @@ fn tile_remoto<'a>(app: &'a App, s: &'a Sala, t: &'a Tile, modo: ModoTile) -> El
     match modo {
         ModoTile::Solta(wid, j) => {
             controles = controles
+                .push(botao_icone(
+                    &icones::OPACIDADE,
+                    if j.opacidade < 0.99 {
+                        "Alternar opacidade do PiP"
+                    } else {
+                        "Deixar janela semi-transparente (PiP)"
+                    },
+                    j.opacidade < 0.99,
+                    Message::OpacidadeJanela(wid),
+                ))
+                .push(botao_icone(
+                    &icones::MOLDURA,
+                    if j.moldura_limpa {
+                        "Mostrar borda da janela"
+                    } else {
+                        "Moldura limpa (sem barra; arraste pelo vídeo)"
+                    },
+                    j.moldura_limpa,
+                    Message::MolduraJanela(wid),
+                ))
                 .push(botao_icone(
                     &icones::FIXAR,
                     if j.fixa {
@@ -2185,18 +2438,72 @@ fn envolver_tile<'a>(
     sempre: bool,
 ) -> El<'a> {
     let compacto = modo == ModoTile::Tira;
-    let (cheia, alternar) = match modo {
-        ModoTile::Solta(wid, j) => (j.cheia, Message::TelaCheiaJanela(wid)),
-        ModoTile::Cheia => (true, Message::TelaCheia(alvo)),
-        ModoTile::Palco | ModoTile::Tira => (false, Message::TelaCheia(alvo)),
+    let (cheia, alternar, pausado, arrastar_janela, moldura_limpa) = match modo {
+        ModoTile::Solta(wid, j) => (
+            j.cheia,
+            Message::TelaCheiaJanela(wid),
+            j.minimizada,
+            j.moldura_limpa.then_some(wid),
+            j.moldura_limpa,
+        ),
+        ModoTile::Cheia => (true, Message::TelaCheia(alvo), app.minimizada, None, false),
+        ModoTile::Palco | ModoTile::Tira => (false, Message::TelaCheia(alvo), app.minimizada, None, false),
     };
+    let emissor_alvo = match alvo {
+        AlvoTile::Remoto(e) => Some(e),
+        AlvoTile::Propria(Fonte::Tela) => s.eu.tela.meu_emissor,
+        AlvoTile::Propria(Fonte::Camera) => s.eu.camera.meu_emissor,
+    };
+    let pings: Vec<enfeites::PingOverlay> = emissor_alvo
+        .map(|em| {
+            s.pings
+                .iter()
+                .filter(|p| p.emissor == em)
+                .map(|p| enfeites::PingOverlay {
+                    nome: p.nome.clone(),
+                    cor: p.cor,
+                    x: p.x,
+                    y: p.y,
+                    criado: p.criado,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let reacoes: Vec<enfeites::ReacaoOverlay> = emissor_alvo
+        .map(|em| {
+            s.reacoes
+                .iter()
+                .filter(|r| r.alvo == Some(em))
+                .map(|r| enfeites::ReacaoOverlay {
+                    id: r.id,
+                    nome: r.nome.clone(),
+                    cor: r.cor,
+                    tipo: r.tipo,
+                    criado: r.criado,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let imagem = imagem.push(
+        canvas(enfeites::OverlayTile {
+            emissor_ping: emissor_alvo,
+            arrastar_janela,
+            pings,
+            reacoes,
+            pausado,
+            reduzir: app.reduzir,
+        })
+        .width(Fill)
+        .height(Fill),
+    );
+
     let parado = cheia && movimento::decorrido(app.mexeu, app.agora) > PARADO;
     let embaixo = |e: El<'a>| column![space::vertical(), e];
 
     let corpo = if sempre {
         hover(imagem.push(embaixo(barra)), space())
     } else {
-        let com_nome = compacto || (modo == ModoTile::Palco && s.tiles_no_palco() > 1);
+        let com_nome = !moldura_limpa && (compacto || (modo == ModoTile::Palco && s.tiles_no_palco() > 1));
         let base = imagem.push(com_nome.then(|| {
             embaixo(
                 container(
@@ -2227,6 +2534,7 @@ fn envolver_tile<'a>(
         area = area.interaction(iced::mouse::Interaction::Hidden);
     }
     let destacado = s.destaque == Some(alvo) && modo == ModoTile::Palco;
+    let pip_transparente = matches!(modo, ModoTile::Solta(_, j) if j.opacidade < 0.99);
     container(area)
         .width(Fill)
         .height(Fill)
@@ -2236,6 +2544,15 @@ fn envolver_tile<'a>(
             1
         })
         .clip(true)
-        .style(tema::moldura_tile(destacado))
+        .style(move |t| {
+            if pip_transparente {
+                container::Style {
+                    background: Some(Color::TRANSPARENT.into()),
+                    ..Default::default()
+                }
+            } else {
+                tema::moldura_tile(destacado)(t)
+            }
+        })
         .into()
 }

@@ -134,6 +134,41 @@ button.primario:hover { filter: brightness(.92); }
 button.primario:active { transform: translateY(1px); }
 button.primario:disabled { opacity: .6; cursor: default; }
 
+.app-bloco {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--linha);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: center;
+}
+.app-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  padding: 10px 14px;
+  border-radius: var(--r);
+  border: 1px solid color-mix(in srgb, var(--foco) 45%, var(--linha));
+  background: color-mix(in srgb, var(--foco) 12%, var(--chao));
+  color: var(--geada);
+  font-weight: 600;
+  font-size: 14px;
+  text-decoration: none;
+  transition: border-color .15s, background-color .15s;
+}
+.app-btn:hover {
+  border-color: var(--foco);
+  background: color-mix(in srgb, var(--foco) 20%, var(--chao));
+}
+.baixar-app {
+  color: var(--apagado);
+  font-size: 12.5px;
+  text-decoration: none;
+}
+.baixar-app:hover { color: var(--geada); text-decoration: underline; }
+
 /* ---------- Sala ---------- */
 .sala { position: relative; z-index: 1; flex: 1; min-height: 0; display: flex; }
 #menu {
@@ -321,6 +356,22 @@ button.titulo:hover { color: var(--geada); }
 input[type="range"] { width: 84px; accent-color: var(--foco); }
 .vu { position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: rgba(255, 255, 255, .05); }
 .vu i { position: absolute; left: 0; right: 0; bottom: 0; height: 100%; background: linear-gradient(to top, #7fe0a0, #ffc56b 70%, #ff7a7a); transform: scaleY(0); transform-origin: bottom; transition: transform .08s linear; }
+
+/* ---------- Ping na tela e reações ---------- */
+.fx-tile { position: absolute; inset: 0; pointer-events: none; overflow: hidden; z-index: 2; }
+.ping-tela { position: absolute; transform: translate(-50%, -50%); animation: ping-fade 2.2s var(--sai) forwards; }
+.ping-anel { position: absolute; left: 0; top: 0; width: 16px; height: 16px; margin: -8px 0 0 -8px; border-radius: 50%; border: 2px solid var(--cor); box-shadow: 0 0 12px var(--cor); animation: ping-onda 1.4s var(--sai) forwards; }
+.ping-ponto { position: absolute; left: 0; top: 0; width: 10px; height: 10px; margin: -5px 0 0 -5px; border-radius: 50%; background: var(--cor); box-shadow: 0 0 0 2px rgba(255, 255, 255, .85); }
+.ping-nome { position: absolute; left: 12px; top: -11px; padding: 2px 8px; border-radius: 999px; background: rgba(13, 18, 32, .85); border: 1px solid color-mix(in srgb, var(--cor) 70%, transparent); color: var(--geada); font-size: 11.5px; font-weight: 600; white-space: nowrap; }
+@keyframes ping-onda { from { transform: scale(.6); opacity: .95; } to { transform: scale(5.4); opacity: 0; } }
+@keyframes ping-fade { 0% { opacity: 0; } 12% { opacity: 1; } 78% { opacity: 1; } 100% { opacity: 0; } }
+
+.reacoes { display: inline-flex; align-items: center; gap: 3px; }
+.ic.breacao { width: 26px; height: 26px; font-size: 13px; color: var(--cor); }
+.reacao-flutuante { position: absolute; right: 26px; bottom: 52px; display: flex; flex-direction: column; align-items: center; gap: 2px; animation: reacao-sobe 2.6s var(--sai) forwards; }
+.reacao-bolha { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; background: rgba(13, 18, 32, .8); border: 1.5px solid var(--cor); color: var(--cor); font-size: 14px; box-shadow: 0 0 14px color-mix(in srgb, var(--cor) 45%, transparent); }
+.reacao-flutuante small { font-size: 10.5px; color: var(--geada); text-shadow: 0 1px 4px #000; }
+@keyframes reacao-sobe { 0% { opacity: 0; transform: translate(var(--dx, 0), 12px) scale(.7); } 14% { opacity: 1; transform: translate(var(--dx, 0), -10px) scale(1); } 100% { opacity: 0; transform: translate(var(--dx, 0), -180px) scale(.92); } }
 
 /* ---------- Animações ---------- */
 .novo { animation: chega .4s var(--sai) both; }

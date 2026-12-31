@@ -1,6 +1,7 @@
 //! Configuração por variáveis de ambiente (ver README do crate).
 
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::convite::ChaveConvite;
@@ -66,6 +67,8 @@ pub struct ConfigSinal {
     /// dono). `true`: qualquer login que o Cloudflare Access deixou passar transmite,
     /// desde que tenha um convite de emissor (que só o dono gera).
     pub emissores_convidados: bool,
+    /// Arquivo opcional para salvar as salas ativas entre reinícios (`BIFROST_ESTADO`).
+    pub arquivo_estado: Option<PathBuf>,
     pub limites: Limites,
 }
 
@@ -76,6 +79,7 @@ impl Default for ConfigSinal {
             origens: Vec::new(),
             validade_convite: Duration::from_secs(12 * 3600),
             emissores_convidados: false,
+            arquivo_estado: None,
             limites: Limites::default(),
         }
     }
@@ -210,6 +214,10 @@ impl Config {
             )?),
             emissores_convidados: ler("BIFROST_EMISSORES_CONVIDADOS")
                 .is_some_and(|v| matches!(v.trim(), "1" | "sim" | "true" | "on")),
+            arquivo_estado: ler("BIFROST_ESTADO")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
             limites,
         };
 

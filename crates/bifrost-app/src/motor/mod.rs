@@ -141,6 +141,8 @@ pub struct PedidoTransmissao {
 #[derive(Debug)]
 pub enum Comando {
     Transmitir(PedidoTransmissao),
+    /// Troca a tela/janela compartilhada sem derrubar a transmissão atual.
+    TrocarTela(Option<AlvoTela>),
     PararTransmissao(Fonte),
     Programas(Vec<String>),
     Silenciar(bool),
@@ -153,6 +155,17 @@ pub enum Comando {
     PararDeAssistir(PeerId),
     Volume(PeerId, f32),
     Mudo(PeerId, bool),
+    /// Aponta um ponto (`x`, `y` em `0.0..=1.0`) na tela de `emissor`.
+    PingTela {
+        emissor: PeerId,
+        x: f32,
+        y: f32,
+    },
+    /// Envia uma reação (`0..=4`) na sala (opcionalmente para `alvo`).
+    Reacao {
+        alvo: Option<PeerId>,
+        tipo: u8,
+    },
     /// Sai e entra de novo com outro nome (o protocolo não tem "trocar nome").
     Renomear(String),
     Sair,
@@ -192,6 +205,21 @@ pub enum Evento {
         emissor: PeerId,
         ev: EventoTile,
     },
+    /// Alguém apontou um ponto (`x`, `y` em `0..=1`) na transmissão de `emissor`.
+    PingTela {
+        emissor: PeerId,
+        de: PeerId,
+        nome: String,
+        x: f32,
+        y: f32,
+    },
+    /// Reação recebida na sala.
+    Reacao {
+        de: PeerId,
+        nome: String,
+        alvo: Option<PeerId>,
+        tipo: u8,
+    },
     Aviso(String),
 }
 
@@ -209,6 +237,10 @@ pub enum EventoTransmissao {
     /// O PeerId da sua conexão de emissor (para não listar a própria transmissão).
     MeuEmissor(PeerId),
     Medidas(Medidas),
+    /// A fonte da tela foi trocada a quente sem derrubar a transmissão.
+    FonteTrocada {
+        resolucao: Option<(u32, u32)>,
+    },
     Som(String),
     Erro(String),
     Parou,
@@ -339,6 +371,13 @@ impl Propria {
             });
         }
         (painel, ligado.clone())
+    }
+
+    /// Devolve o painel e a chave `ligado` já abertos para uma fonte (troca a quente).
+    pub fn painel_e_ligado(&self, fonte: Fonte) -> Option<(Arc<Painel>, Arc<AtomicBool>)> {
+        let (atual, ligado, _, _) = self.slot(fonte);
+        let v = atual.lock().ok()?.clone()?;
+        Some((v.painel, ligado.clone()))
     }
 
     /// A transmissão dessa fonte acabou.
