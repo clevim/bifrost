@@ -185,11 +185,25 @@ mod linux {
         let real = std::env::current_exe()?;
         liberar_captura(&dados, &real)?;
         let exe = var("APPIMAGE").map_or(real, PathBuf::from);
-        if gravar(&dados, &exe, instalado)? {
+        let (mudou_desktop, mudou_icone) = gravar(&dados, &exe, instalado)?;
+        if mudou_desktop {
             // Registra o protocolo `bifrost://` no ambiente (ignora se xdg-mime faltar).
             let _ = std::process::Command::new("xdg-mime")
                 .args(["default", "bifrost.desktop", "x-scheme-handler/bifrost"])
                 .spawn();
+        }
+        if mudou_icone {
+            let hicolor = dados.join("icons/hicolor");
+            let _ = std::process::Command::new("gtk-update-icon-cache")
+                .args(["-q", "-t", "-f"])
+                .arg(&hicolor)
+                .spawn();
+            if let Some(cache) = var("XDG_CACHE_HOME")
+                .map(PathBuf::from)
+                .or_else(|| Some(PathBuf::from(var("HOME")?).join(".cache")))
+            {
+                let _ = std::fs::remove_file(cache.join("icon-cache.kcache"));
+            }
         }
         Ok(())
     }
@@ -222,39 +236,47 @@ mod linux {
         std::fs::write(&f, novo)
     }
 
-    pub fn gravar(dados: &Path, exe: &Path, instalado: bool) -> std::io::Result<bool> {
+    /// Devolve `(mudou_desktop, mudou_icone)`. Os ícones são sempre conferidos por
+    /// conteúdo: assim uma auto-atualização do AppImage no mesmo caminho troca o ícone
+    /// na barra de tarefas mesmo sem o `.desktop` mudar.
+    pub fn gravar(dados: &Path, exe: &Path, instalado: bool) -> std::io::Result<(bool, bool)> {
         let atalho = dados.join("applications/bifrost.desktop");
         let atual = std::fs::read_to_string(&atalho).ok();
         if atual.as_ref().is_some_and(|t| !t.contains(MARCA)) {
-            return Ok(false);
+            return Ok((false, false));
         }
         if instalado {
             // O pacote do sistema chegou depois: o nosso esconderia o dele.
             if atual.is_some() {
                 std::fs::remove_file(&atalho)?;
             }
-            return Ok(false);
+            return Ok((false, false));
+        }
+        let icones = dados.join("icons/hicolor");
+        let mut mudou_icone = false;
+        for (pasta, nome, bytes) in [
+            ("128x128/apps", "bifrost.png", PNG),
+            ("scalable/apps", "bifrost.svg", SVG),
+        ] {
+            let p = icones.join(pasta);
+            let destino = p.join(nome);
+            if std::fs::read(&destino).ok().as_deref() != Some(bytes) {
+                std::fs::create_dir_all(&p)?;
+                std::fs::write(&destino, bytes)?;
+                mudou_icone = true;
+            }
         }
         let novo = DESKTOP.replace(
             &format!("Exec={NO_PACOTE} %u\n"),
             &format!("Exec={} %u\n{MARCA}\n", citar(exe)),
         );
         if atual.as_deref() == Some(novo.as_str()) {
-            return Ok(false);
-        }
-        let icones = dados.join("icons/hicolor");
-        for (pasta, nome, bytes) in [
-            ("128x128/apps", "bifrost.png", PNG),
-            ("scalable/apps", "bifrost.svg", SVG),
-        ] {
-            let p = icones.join(pasta);
-            std::fs::create_dir_all(&p)?;
-            std::fs::write(p.join(nome), bytes)?;
+            return Ok((false, mudou_icone));
         }
         std::fs::create_dir_all(dados.join("applications"))?;
         std::fs::write(&atalho, novo)?;
         log::info!("atalho: gravado em {}", atalho.display());
-        Ok(true)
+        Ok((true, mudou_icone))
     }
 
     /// O caminho entre aspas, como o `Exec=` do padrão pede (espaços, `%`, `$`…).
@@ -290,7 +312,15 @@ mod linux {
             let t = std::fs::read_to_string(&f).unwrap();
             assert!(t.contains("Exec=\"/opt/meu app/bifrost\" %u\n"), "{t}");
             assert!(t.contains("MimeType=x-scheme-handler/bifrost;\n"), "{t}");
-            assert!(d.join("icons/hicolor/scalable/apps/bifrost.svg").exists());
+            let ic_svg = d.join("icons/hicolor/scalable/apps/bifrost.svg");
+            assert!(ic_svg.exists());
+
+            // Mesmo com o .desktop igual, se o ícone em disco estiver velho ele é atualizado.
+            std::fs::write(&ic_svg, b"velho").unwrap();
+            let (mudou_desk, mudou_ic) =
+                gravar(&d, Path::new("/opt/meu app/bifrost"), false).unwrap();
+            assert!(!mudou_desk && mudou_ic);
+            assert_eq!(std::fs::read(&ic_svg).unwrap(), SVG);
 
             let c = d.join("applications/bifrost-captura.desktop");
             liberar_captura(&d, Path::new("/tmp/.mount_x/usr/bin/bifrost")).unwrap();
