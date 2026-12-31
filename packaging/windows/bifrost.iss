@@ -1,8 +1,8 @@
 ; Instalador do Bifrost v2 para Windows (Inno Setup 6).
-; Compilado no CI com: iscc /DVersao=0.2.3 /DOrigem=<pasta com os .exe> packaging\windows\bifrost.iss
+; Compilado no CI com: iscc /DVersao=0.2.4 /DOrigem=<pasta com os .exe> packaging\windows\bifrost.iss
 
 #ifndef Versao
-  #define Versao "0.2.3"
+  #define Versao "0.2.4"
 #endif
 #ifndef Origem
   #define Origem "..\..\dist\windows"
