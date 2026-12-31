@@ -544,7 +544,7 @@ impl App {
         }
         let vu_visivel = !self.minimizada
             && s.cheia.is_none()
-            && (s.ajustes_abertos || s.dimmer_som_aberto || (self.focada && mostrar_grafo));
+            && (s.ajustes_abertos || s.dimmer_som_aberto || self.focada);
         s.motor.definir_vu_visivel(vu_visivel);
     }
 
@@ -1633,7 +1633,7 @@ impl App {
                         cheia: false,
                         minimizada: false,
                         opacidade: 1.0,
-                        moldura_limpa: true,
+                        moldura_limpa: false,
                     },
                 );
                 if s.destaque == Some(alvo) {
@@ -1681,10 +1681,8 @@ impl App {
             Message::MolduraJanela(wid) => {
                 if let Some(j) = s.soltas.get_mut(&wid) {
                     j.moldura_limpa = !j.moldura_limpa;
-                    window::toggle_decorations(wid)
-                } else {
-                    Task::none()
                 }
+                Task::none()
             }
             Message::TelaCheiaJanela(wid) => {
                 if let Some(j) = s.soltas.get_mut(&wid) {

@@ -73,7 +73,20 @@ fn view_janela_solta<'a>(app: &'a App, wid: window::Id) -> El<'a> {
             .style(tema::palco)
             .into();
     };
-    let corpo: El = match j.alvo {
+    let (titulo_solta, cor_ponto): (String, Color) = match j.alvo {
+        AlvoTile::Remoto(emissor) => {
+            let cor = tema::cor_de(&s.dono(emissor).to_string());
+            let nome = s
+                .no_ar
+                .get(&emissor)
+                .map(|x| x.nome.as_str())
+                .unwrap_or("Transmissão");
+            (format!("Bifröst · {nome}"), cor)
+        }
+        AlvoTile::Propria(Fonte::Tela) => ("Bifröst · Sua tela".into(), tema::FOCO),
+        AlvoTile::Propria(Fonte::Camera) => ("Bifröst · Sua câmera".into(), tema::CORES[4]),
+    };
+    let video_corpo: El = match j.alvo {
         AlvoTile::Remoto(emissor) => match s.tiles.iter().find(|t| t.emissor == emissor) {
             Some(t) => tile_remoto(app, s, t, ModoTile::Solta(wid, j)),
             None => container(text("Transmissão encerrada.").size(14).color(tema::APAGADO))
@@ -86,6 +99,59 @@ fn view_janela_solta<'a>(app: &'a App, wid: window::Id) -> El<'a> {
                 .center(Fill)
                 .into(),
         },
+    };
+    let corpo: El = if !j.moldura_limpa && !j.cheia {
+        let info = row![
+            logo_canvas(app, 22.0, 14.0, s.eu.no_ar(), s.ar_mudou),
+            container(space().width(6).height(6)).style(move |_: &iced::Theme| container::Style {
+                background: Some(cor_ponto.into()),
+                border: iced::border::rounded(999),
+                ..Default::default()
+            }),
+            text(titulo_solta)
+                .size(12.5)
+                .font(tema::FONTE_600)
+                .color(tema::GEADA)
+                .wrapping(text::Wrapping::None),
+        ]
+        .spacing(7)
+        .align_y(Alignment::Center);
+
+        let arraste = mouse_area(
+            container(info)
+                .width(Fill)
+                .height(Fill)
+                .align_y(Alignment::Center)
+                .clip(true),
+        )
+        .on_press(Message::ArrastarJanela(wid))
+        .on_double_click(Message::MaximizarJanela(wid));
+
+        let barra_solta = container(
+            row![arraste, controles_janela(wid)]
+                .spacing(6)
+                .align_y(Alignment::Center),
+        )
+        .padding(Padding {
+            top: 0.0,
+            right: 6.0,
+            bottom: 0.0,
+            left: 10.0,
+        })
+        .height(34)
+        .center_y(34)
+        .style(tema::cabecalho);
+
+        column![
+            barra_solta,
+            faixa(app, s),
+            container(video_corpo).width(Fill).height(Fill),
+        ]
+        .width(Fill)
+        .height(Fill)
+        .into()
+    } else {
+        video_corpo
     };
     let transparente = j.opacidade < 0.99;
     let estilo = if transparente {
@@ -655,48 +721,6 @@ fn tela_sala<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
 }
 
 fn medidas_texto(s: &Sala) -> (String, Color) {
-    if s.eu.no_ar() {
-        let mut partes = Vec::new();
-        if s.eu.tela.no_ar() {
-            let m = &s.eu.tela.medidas;
-            if let Some((w, h)) = m.resolucao.filter(|(w, h)| *w > 0 && *h > 0) {
-                partes.push(format!("Tela {w}×{h}"));
-            } else {
-                partes.push("Tela".into());
-            }
-            partes.push(format!("{:.1} Mbps", m.kbps as f32 / 1000.0));
-        }
-        if s.eu.camera.no_ar() {
-            let m = &s.eu.camera.medidas;
-            if s.eu.tela.no_ar() {
-                partes.push("Câmera".into());
-            } else {
-                partes.push(format!("Câmera {:.1} Mbps", m.kbps as f32 / 1000.0));
-            }
-        }
-        let assistindo = s.eu.tela.medidas.assistindo + s.eu.camera.medidas.assistindo;
-        partes.push(format!("{assistindo} assistindo"));
-        let via =
-            s.eu.tela
-                .medidas
-                .via
-                .as_deref()
-                .or(s.eu.camera.medidas.via.as_deref());
-        if let Some(v) = via {
-            partes.push(format!("via {v}"));
-        }
-        let prob = s.eu.tela.medidas.problema.as_deref().or(s
-            .eu
-            .camera
-            .medidas
-            .problema
-            .as_deref());
-        if let Some(p) = prob {
-            partes.push(p.to_string());
-            return (partes.join(" · "), tema::ALERTA);
-        }
-        return (partes.join(" · "), tema::MEDIDAS);
-    }
     match &s.con {
         Conexao::Conectando(1) => ("conectando…".into(), tema::APAGADO),
         Conexao::Conectando(n) => (format!("reconectando… (tentativa {n})"), tema::ALERTA),
@@ -712,35 +736,120 @@ fn medidas_texto(s: &Sala) -> (String, Color) {
     }
 }
 
+/// Chip compacto de telemetria no cabeçalho (AO VIVO, resolução/bitrate, espectadores, rota).
+fn chip_topo<'a>(texto: String, cor_texto: Color, destaque: Option<Color>) -> El<'a> {
+    let mut r = row![].spacing(5).align_y(Alignment::Center);
+    if let Some(c) = destaque {
+        r = r.push(
+            container(space().width(6).height(6)).style(move |_: &iced::Theme| container::Style {
+                background: Some(c.into()),
+                border: iced::border::rounded(999),
+                ..Default::default()
+            }),
+        );
+    }
+    r = r.push(
+        text(texto)
+            .size(11.5)
+            .font(tema::FONTE_600)
+            .color(cor_texto)
+            .wrapping(text::Wrapping::None),
+    );
+    let fundo = destaque
+        .map(|c| tema::alfa(c, 0.14))
+        .unwrap_or_else(|| tema::alfa(tema::SUP, 0.85));
+    let borda = destaque
+        .map(|c| tema::alfa(c, 0.42))
+        .unwrap_or_else(|| tema::alfa(tema::LINHA, 0.9));
+    container(r)
+        .padding([3, 8])
+        .style(move |_: &iced::Theme| container::Style {
+            background: Some(fundo.into()),
+            border: iced::border::rounded(999).color(borda).width(1.0),
+            ..Default::default()
+        })
+        .into()
+}
+
 fn cabecalho<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
-    let (med, cor) = medidas_texto(s);
     let tem_videos = s.tem_tiles_no_palco();
     let copiado = s
         .link_copiado
         .is_some_and(|t| movimento::decorrido(t, app.agora) < 2.0);
 
+    let mut info = row![
+        logo_canvas(app, 32.0, 21.0, s.eu.no_ar(), s.ar_mudou),
+        text("Bifröst").size(16.0).font(tema::FONTE_700),
+    ]
+    .spacing(9)
+    .align_y(Alignment::Center);
+
+    if s.eu.no_ar() {
+        info = info.push(chip_topo("AO VIVO".into(), tema::ERRO, Some(tema::ERRO)));
+        if s.eu.tela.no_ar() {
+            let m = &s.eu.tela.medidas;
+            let res = match m.resolucao.filter(|(w, h)| *w > 0 && *h > 0) {
+                Some((w, h)) => format!("{w}×{h} · {:.1} Mbps", m.kbps as f32 / 1000.0),
+                None => format!("Tela · {:.1} Mbps", m.kbps as f32 / 1000.0),
+            };
+            info = info.push(chip_topo(res, tema::FOCO, Some(tema::FOCO)));
+        }
+        if s.eu.camera.no_ar() {
+            let txt = if s.eu.tela.no_ar() {
+                "Câmera".into()
+            } else {
+                format!("Câmera · {:.1} Mbps", s.eu.camera.medidas.kbps as f32 / 1000.0)
+            };
+            info = info.push(chip_topo(txt, tema::CORES[4], Some(tema::CORES[4])));
+        }
+        let assistindo = s.eu.tela.medidas.assistindo + s.eu.camera.medidas.assistindo;
+        let cor_v = if assistindo > 0 { tema::OK } else { tema::APAGADO };
+        info = info.push(chip_topo(
+            if assistindo == 1 {
+                "1 assistindo".into()
+            } else {
+                format!("{assistindo} assistindo")
+            },
+            cor_v,
+            (assistindo > 0).then_some(tema::OK),
+        ));
+        let via = s
+            .eu
+            .tela
+            .medidas
+            .via
+            .as_deref()
+            .or(s.eu.camera.medidas.via.as_deref());
+        if let Some(v) = via {
+            info = info.push(chip_topo(v.to_string(), tema::MEDIDAS, None));
+        }
+        let prob = s
+            .eu
+            .tela
+            .medidas
+            .problema
+            .as_deref()
+            .or(s.eu.camera.medidas.problema.as_deref());
+        if let Some(p) = prob {
+            info = info.push(chip_topo(p.to_string(), tema::ALERTA, Some(tema::ALERTA)));
+        }
+    } else {
+        let (med, cor) = medidas_texto(s);
+        let ponto = match &s.con {
+            Conexao::NaSala => Some(tema::OK),
+            Conexao::Conectando(_) | Conexao::Caiu(_) => Some(tema::ALERTA),
+            Conexao::Recusado(_) => Some(tema::ERRO),
+        };
+        info = info.push(chip_topo(med, cor, ponto));
+    }
+
     // Área esquerda arrastável (funciona como barra de título nativa, sem barra cinza do SO)
     let area_arraste = mouse_area(
-        container(
-            row![
-                logo_canvas(app, 32.0, 21.0, s.eu.no_ar(), s.ar_mudou),
-                text("Bifröst").size(16.0).font(tema::FONTE_600),
-                container(
-                    text(med)
-                        .size(12.5)
-                        .color(cor)
-                        .font(tema::FONTE_500)
-                        .wrapping(text::Wrapping::None)
-                )
-                .width(Fill)
-                .clip(true),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-        )
-        .width(Fill)
-        .height(Fill)
-        .align_y(Alignment::Center),
+        container(info)
+            .width(Fill)
+            .height(Fill)
+            .align_y(Alignment::Center)
+            .clip(true),
     )
     .on_press(Message::ArrastarJanela(app.janela))
     .on_double_click(Message::MaximizarJanela(app.janela));
@@ -835,7 +944,15 @@ fn faixa<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
         app.reduzir,
         enfeites::curva_faixa,
     );
-    canvas(Faixa { progresso: p }).width(Fill).height(2).into()
+    canvas(Faixa {
+        progresso: p,
+        vu: s.eu.vu,
+        pausado: app.minimizada,
+        reduzir: app.reduzir,
+    })
+    .width(Fill)
+    .height(2)
+    .into()
 }
 
 // ---------------------------------------------------------------- painel flutuante de ajustes
@@ -1876,10 +1993,11 @@ fn palco_grafo<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
         .into()
 }
 
-/// Botão principal de canal no ar dentro de uma ilha da dock (ícone + ponto vivo;
-/// no hover vira vermelho suave indicando encerrar ao clicar — sem texto cortado).
+/// Botão principal de canal no ar dentro de uma ilha da dock (ponto vivo + ícone +
+/// palavra inteira; no hover vira vermelho suave indicando encerrar ao clicar).
 fn botao_canal_vivo<'a>(
     h: &svg::Handle,
+    rotulo: &'a str,
     dica: &'a str,
     cor: Color,
     msg: Message,
@@ -1892,11 +2010,18 @@ fn botao_canal_vivo<'a>(
         }
     });
     let b = button(
-        row![ponto, icone(h, 15.5, cor)]
-            .spacing(6)
-            .align_y(Alignment::Center),
+        row![
+            ponto,
+            icone(h, 14.5, cor),
+            text(rotulo)
+                .size(12.5)
+                .font(tema::FONTE_600)
+                .wrapping(text::Wrapping::None),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
     )
-    .padding([6, 10])
+    .padding([6, 11])
     .style(tema::botao_canal_vivo(cor))
     .on_press(msg);
     tooltip(
@@ -1910,7 +2035,7 @@ fn botao_canal_vivo<'a>(
     .into()
 }
 
-/// Barra inferior flutuante em ilhas coesas: [Tela] [Câmera] [Amigos] [Reações].
+/// Barra inferior flutuante em ilhas coesas sobre aura viva com espectro e micro-partículas.
 fn dock_inferior<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
     let pode = s.pode_transmitir() && s.con == Conexao::NaSala;
     let tx = &app.cfg.transmissao;
@@ -1928,6 +2053,7 @@ fn dock_inferior<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
             row![
                 botao_canal_vivo(
                     &icones::TELA,
+                    "Tela",
                     "Transmitindo tela · clique para encerrar",
                     tema::FOCO,
                     Message::AlternarCompartilhar(Fonte::Tela),
@@ -1989,7 +2115,7 @@ fn dock_inferior<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
         )
     };
 
-    // Ilha 2: Câmera (no ar → cápsula violeta com controle de fechar e olho; fora do ar → "Câmera").
+    // Ilha 2: Câmera (no ar → cápsula violeta com "Câmera" inteiro + olho; fora do ar → "Câmera").
     let cor_cam = tema::CORES[4];
     let ilha_cam: El = if s.eu.camera.no_ar() {
         let vendo_cam = s.motor.vista_propria(Fonte::Camera).is_some();
@@ -1997,6 +2123,7 @@ fn dock_inferior<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
             row![
                 botao_canal_vivo(
                     &icones::CAM,
+                    "Câmera",
                     "Câmera ativa · clique para fechar",
                     cor_cam,
                     Message::AlternarCompartilhar(Fonte::Camera),
@@ -2090,10 +2217,22 @@ fn dock_inferior<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
         );
     }
 
-    container(r)
-        .padding([5, 8])
-        .style(tema::barra_flutuante)
-        .into()
+    // `conteudo` vem primeiro no `stack!` para que o tamanho da dock acompanhe exatamente
+    // as ilhas; `AuraDock` desenha por cima apenas a borda espectral e micro-partículas
+    // (centro 100% transparente e sem interceptar cliques).
+    let conteudo = container(r)
+        .padding([6, 10])
+        .style(tema::barra_dock(s.eu.no_ar()));
+    let aura = canvas(enfeites::AuraDock {
+        no_ar: s.eu.no_ar(),
+        vu: s.eu.vu,
+        pausado: app.minimizada,
+        reduzir: app.reduzir,
+    })
+    .width(Fill)
+    .height(Fill);
+
+    stack![conteudo, aura].into()
 }
 
 /// Cinco botões compactos de reação com ícones próprios nas cores da aurora (atalhos 1..5).

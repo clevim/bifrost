@@ -237,7 +237,7 @@ pub fn dica(_: &Theme) -> container::Style {
     }
 }
 
-/// Barra flutuante (dock inferior e pílulas sobre o palco).
+/// Barra flutuante (pílulas sobre o palco).
 pub fn barra_flutuante(_: &Theme) -> container::Style {
     container::Style {
         background: Some(alfa(CHAO, 0.92).into()),
@@ -247,6 +247,27 @@ pub fn barra_flutuante(_: &Theme) -> container::Style {
             color: Color::from_rgba(0.0, 0.0, 0.0, 0.50),
             offset: Vector::new(0.0, 10.0),
             blur_radius: 28.0,
+        },
+        ..Default::default()
+    }
+}
+
+/// Cápsula da dock inferior (no ar, deixa a borda espectral da `AuraDock` brilhar limpa).
+pub fn barra_dock(no_ar: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(alfa(CHAO, 0.93).into()),
+        text_color: Some(GEADA),
+        border: border::rounded(999.0)
+            .color(if no_ar {
+                Color::TRANSPARENT
+            } else {
+                alfa(BORDA_HOVER, 0.82)
+            })
+            .width(1.0),
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, if no_ar { 0.62 } else { 0.50 }),
+            offset: Vector::new(0.0, 10.0),
+            blur_radius: if no_ar { 34.0 } else { 28.0 },
         },
         ..Default::default()
     }

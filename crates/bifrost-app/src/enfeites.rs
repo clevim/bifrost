@@ -52,18 +52,53 @@ pub fn curva_faixa(t: f32) -> f32 {
     movimento::bezier(0.2, 0.7, 0.2, 1.0, t)
 }
 
-/// A linha do cabeçalho com o espectro por cima.
+/// A linha do cabeçalho com o espectro por cima — quando no ar, um feixe luminoso
+/// suave desliza continuamente ao longo da ponte e pulsa com o VU do áudio.
 #[derive(Debug, Clone, Copy)]
 pub struct Faixa {
     pub progresso: f32,
+    pub vu: f32,
+    pub pausado: bool,
+    pub reduzir: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct EstadoFaixa {
+    fase: f32,
+    ultimo: Option<Instant>,
 }
 
 impl<M> canvas::Program<M> for Faixa {
-    type State = ();
+    type State = EstadoFaixa;
+
+    fn update(
+        &self,
+        estado: &mut EstadoFaixa,
+        evento: &Event,
+        _: Rectangle,
+        _: mouse::Cursor,
+    ) -> Option<canvas::Action<M>> {
+        let Event::Window(window::Event::RedrawRequested(agora)) = evento else {
+            return None;
+        };
+        if self.pausado || self.reduzir || self.progresso < 0.98 {
+            estado.ultimo = None;
+            return None;
+        }
+        let dt = estado
+            .ultimo
+            .map(|u| agora.saturating_duration_since(u).as_secs_f32().min(0.1))
+            .unwrap_or(1.0 / 30.0);
+        estado.ultimo = Some(*agora);
+        estado.fase = (estado.fase + dt * (0.22 + self.vu * 0.35)).fract();
+        Some(canvas::Action::request_redraw_at(
+            *agora + crate::particulas::ate_o_proximo(30.0),
+        ))
+    }
 
     fn draw(
         &self,
-        _: &(),
+        estado: &EstadoFaixa,
         r: &Renderer,
         _: &Theme,
         b: Rectangle,
@@ -85,6 +120,140 @@ impl<M> canvas::Program<M> for Faixa {
                     ..Fill::default()
                 },
             );
+            if !self.reduzir && self.progresso >= 0.98 && b.width > 40.0 {
+                let cx = estado.fase * (b.width + 260.0) - 130.0;
+                let x0 = (cx - 120.0).max(0.0);
+                let x1 = (cx + 120.0).min(b.width);
+                if x1 > x0 {
+                    let g = gradient::Linear::new(
+                        Point::new(cx - 120.0, 0.0),
+                        Point::new(cx + 120.0, 0.0),
+                    )
+                    .add_stop(0.0, tema::alfa(Color::WHITE, 0.0))
+                    .add_stop(0.5, tema::alfa(Color::WHITE, 0.48 + self.vu * 0.32))
+                    .add_stop(1.0, tema::alfa(Color::WHITE, 0.0));
+                    f.fill_rectangle(
+                        Point::new(x0, 0.0),
+                        Size::new(x1 - x0, b.height),
+                        Fill {
+                            style: canvas::Style::Gradient(Gradient::Linear(g)),
+                            ..Fill::default()
+                        },
+                    );
+                }
+            }
+        }
+        vec![f.into_geometry()]
+    }
+}
+
+/// Fundo/aura viva da dock inferior: cápsula escura translúcida com borda em gradiente
+/// espectral e micro-partículas sutis deslizando quando você está no ar.
+#[derive(Debug, Clone, Copy)]
+pub struct AuraDock {
+    pub no_ar: bool,
+    pub vu: f32,
+    pub pausado: bool,
+    pub reduzir: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct EstadoAuraDock {
+    fase: f32,
+    ultimo: Option<Instant>,
+}
+
+impl<M> canvas::Program<M> for AuraDock {
+    type State = EstadoAuraDock;
+
+    fn update(
+        &self,
+        estado: &mut EstadoAuraDock,
+        evento: &Event,
+        _: Rectangle,
+        _: mouse::Cursor,
+    ) -> Option<canvas::Action<M>> {
+        let Event::Window(window::Event::RedrawRequested(agora)) = evento else {
+            return None;
+        };
+        if self.pausado || self.reduzir || !self.no_ar {
+            estado.ultimo = None;
+            return None;
+        }
+        let dt = estado
+            .ultimo
+            .map(|u| agora.saturating_duration_since(u).as_secs_f32().min(0.1))
+            .unwrap_or(1.0 / 30.0);
+        estado.ultimo = Some(*agora);
+        estado.fase = (estado.fase + dt * (0.35 + self.vu * 0.9)) % TAU;
+        Some(canvas::Action::request_redraw_at(
+            *agora + crate::particulas::ate_o_proximo(30.0),
+        ))
+    }
+
+    fn draw(
+        &self,
+        estado: &EstadoAuraDock,
+        r: &Renderer,
+        _: &Theme,
+        b: Rectangle,
+        _: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut f = Frame::new(r, b.size());
+        if !self.no_ar || b.width < 12.0 || b.height < 12.0 {
+            return vec![f.into_geometry()];
+        }
+        let raio = (b.height * 0.48).min(26.0);
+        let corpo = Path::rounded_rectangle(
+            Point::new(0.75, 0.75),
+            Size::new(b.width - 1.5, b.height - 1.5),
+            raio.into(),
+        );
+        // Contorno espectral translúcido (centro transparente: botões abaixo continuam clicáveis)
+        let forca = (0.50 + self.vu * 0.42).clamp(0.0, 0.94);
+        f.stroke(
+            &corpo,
+            Stroke {
+                style: canvas::Style::Gradient(espectro(
+                    Point::ORIGIN,
+                    Point::new(b.width, 0.0),
+                    forca,
+                )),
+                width: 1.35,
+                ..Stroke::default()
+            },
+        );
+        // Filete inferior de luz suave sob a dock (assinatura da ponte Bifröst)
+        let x0 = raio;
+        let x1 = (b.width - raio).max(x0 + 1.0);
+        f.stroke(
+            &Path::line(Point::new(x0, b.height - 1.5), Point::new(x1, b.height - 1.5)),
+            Stroke {
+                style: canvas::Style::Gradient(espectro(
+                    Point::new(x0, 0.0),
+                    Point::new(x1, 0.0),
+                    0.30 + self.vu * 0.38,
+                )),
+                width: 2.5,
+                line_cap: canvas::LineCap::Round,
+                ..Stroke::default()
+            },
+        );
+        // Micro-partículas sutis deslizando nas bordas superior e inferior da cápsula
+        if !self.reduzir {
+            for k in 0..7 {
+                let fk = k as f32;
+                let u = ((fk / 7.0) + estado.fase / TAU * (0.52 + (k % 3) as f32 * 0.16)).fract();
+                let px = x0 + u * (x1 - x0);
+                let py = if k % 2 == 0 {
+                    3.0 + (u * TAU + estado.fase + fk).sin() * 1.4
+                } else {
+                    b.height - 3.0 + (u * TAU - estado.fase + fk).cos() * 1.4
+                };
+                let cor = tema::CORES[k % tema::CORES.len()];
+                let brilho = (u * std::f32::consts::PI).sin() * (0.36 + self.vu * 0.44);
+                desenhar_halo(&mut f, Point::new(px, py), 3.8 + self.vu * 1.8, cor, brilho);
+            }
         }
         vec![f.into_geometry()]
     }
