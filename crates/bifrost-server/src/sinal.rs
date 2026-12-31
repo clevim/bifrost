@@ -42,8 +42,10 @@ const SALA_MAX: usize = 64;
 const NOME_MAX: usize = 40;
 /// Intervalo mínimo entre dois `pedir_chave` do mesmo espectador.
 const PEDIR_CHAVE_MIN: Duration = Duration::from_millis(500);
-/// Intervalo mínimo entre dois pings na tela por conexão.
+/// Intervalo mínimo entre dois pings de clique na tela por conexão.
 const PING_TELA_MIN: Duration = Duration::from_millis(200);
+/// Intervalo mínimo entre pontos de traço efêmero (laser pointer) por conexão (~35 Hz).
+const TRACO_TELA_MIN: Duration = Duration::from_millis(28);
 /// Intervalo mínimo entre duas reações por conexão.
 const REACAO_MIN: Duration = Duration::from_millis(300);
 /// Código máximo de reação aceito (0..=4).
@@ -914,8 +916,18 @@ impl Estado {
             .is_some_and(|s| s.eh_emissor(emissor))
     }
 
-    /// Espalha um ping na tela de `emissor` para todos na sala.
-    fn ping_tela(&self, sala: &str, de: PeerId, emissor: PeerId, x: f32, y: f32) {
+    /// Espalha um ping ou ponto de traço efêmero na tela de `emissor` para todos na sala.
+    #[allow(clippy::too_many_arguments)]
+    fn ping_tela(
+        &self,
+        sala: &str,
+        de: PeerId,
+        emissor: PeerId,
+        x: f32,
+        y: f32,
+        traco: bool,
+        inicio: bool,
+    ) {
         let salas = self.salas();
         let Some(s) = salas.get(sala) else { return };
         if !s.eh_emissor(emissor) {
@@ -931,6 +943,8 @@ impl Estado {
                 nome: nome.clone(),
                 x,
                 y,
+                traco,
+                inicio,
             });
         }
     }
@@ -1394,19 +1408,31 @@ impl Sessao {
                     tracing::debug!(peer = eu, perda_pct, rtt_ms, recebido_kbps, "estatística");
                 }
             }
-            DoCliente::PingTela { emissor, x, y } => {
+            DoCliente::PingTela {
+                emissor,
+                x,
+                y,
+                traco,
+                inicio,
+            } => {
                 if x.is_finite()
                     && y.is_finite()
                     && (0.0..=1.0).contains(&x)
                     && (0.0..=1.0).contains(&y)
                 {
                     let agora = Instant::now();
+                    let intervalo = if traco {
+                        TRACO_TELA_MIN
+                    } else {
+                        PING_TELA_MIN
+                    };
                     if self
                         .ultimo_ping_tela
-                        .is_none_or(|t| agora.saturating_duration_since(t) >= PING_TELA_MIN)
+                        .is_none_or(|t| agora.saturating_duration_since(t) >= intervalo)
                     {
                         self.ultimo_ping_tela = Some(agora);
-                        self.estado.ping_tela(&sala, eu, emissor, x, y);
+                        self.estado
+                            .ping_tela(&sala, eu, emissor, x, y, traco, inicio);
                     }
                 }
             }

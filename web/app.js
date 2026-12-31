@@ -465,7 +465,7 @@
       case "ping_tela": {
         const t = est.telas.get(m.emissor);
         if (t && typeof m.x === "number" && typeof m.y === "number") {
-          mostrarPing(t, m.de, String(m.nome || ""), m.x, m.y);
+          mostrarPing(t, m.de, String(m.nome || ""), m.x, m.y, Boolean(m.traco), Boolean(m.inicio));
         }
         break;
       }
@@ -479,15 +479,78 @@
     }
   }
 
-  /** Desenha um ping expansivo na cor de quem apontou sobre o vídeo. */
-  function mostrarPing(t, de, nome, x, y) {
+  /** Desenha um ping expansivo ou ponto de traço efêmero (laser pointer) sobre o vídeo. */
+  function mostrarPing(t, de, nome, x, y, traco, inicio) {
+    const cx = Math.max(0, Math.min(1, x));
+    const cy = Math.max(0, Math.min(1, y));
+    if (traco) {
+      t.tracos.push({ de, nome, cor: cor(de), x: cx, y: cy, inicio: Boolean(inicio), em: performance.now() });
+      if (t.tracos.length > 240) t.tracos.splice(0, t.tracos.length - 240);
+      animarTracos(t);
+      return;
+    }
+    // Ponto inicial também entra no histórico de traço para conectar se o autor arrastar.
+    t.tracos.push({ de, nome, cor: cor(de), x: cx, y: cy, inicio: true, em: performance.now(), soPing: true });
+    if (t.tracos.length > 240) t.tracos.splice(0, t.tracos.length - 240);
     const p = el("div", "ping-tela");
-    p.style.left = `${Math.max(0, Math.min(1, x)) * 100}%`;
-    p.style.top = `${Math.max(0, Math.min(1, y)) * 100}%`;
+    p.style.left = `${cx * 100}%`;
+    p.style.top = `${cy * 100}%`;
     p.style.setProperty("--cor", cor(de));
     p.append(el("span", "ping-anel"), el("span", "ping-ponto"), el("span", "ping-nome", nome));
     t.fx.append(p);
     setTimeout(() => p.remove(), 2200);
+  }
+
+  function animarTracos(t) {
+    if (t.rafTracos || !t.laser) return;
+    const DUR = 2400;
+    const passo = (agora) => {
+      t.rafTracos = 0;
+      t.tracos = t.tracos.filter((p) => agora - p.em < DUR);
+      const c = t.laser;
+      const w = t.el.clientWidth || 1;
+      const h = t.el.clientHeight || 1;
+      const dpr = Math.min(devicePixelRatio || 1, 2);
+      if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) {
+        c.width = Math.round(w * dpr);
+        c.height = Math.round(h * dpr);
+      }
+      const ctx = c.getContext("2d");
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+      const ult = new Map();
+      let temDesenho = false;
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      for (const p of t.tracos) {
+        const px = p.x * w, py = p.y * h;
+        const fade = Math.pow(1 - Math.min(1, (agora - p.em) / DUR), 1.55);
+        if (!p.soPing && !p.inicio && ult.has(p.de)) {
+          const ant = ult.get(p.de);
+          if (p.em - ant.em < 450) {
+            temDesenho = true;
+            ctx.save();
+            ctx.strokeStyle = p.cor;
+            ctx.globalAlpha = 0.32 * fade;
+            ctx.lineWidth = 9 * (0.35 + 0.65 * fade);
+            ctx.beginPath();
+            ctx.moveTo(ant.px, ant.py);
+            ctx.lineTo(px, py);
+            ctx.stroke();
+            ctx.strokeStyle = "#eef6ff";
+            ctx.globalAlpha = 0.92 * fade;
+            ctx.lineWidth = 3 * (0.35 + 0.65 * fade);
+            ctx.stroke();
+            ctx.restore();
+          }
+        }
+        ult.set(p.de, { px, py, em: p.em });
+      }
+      if (temDesenho || t.tracos.some((p) => !p.soPing)) {
+        t.rafTracos = requestAnimationFrame(passo);
+      }
+    };
+    t.rafTracos = requestAnimationFrame(passo);
   }
 
   /** Sobe uma reação flutuante no canto direito do vídeo. */
@@ -558,23 +621,51 @@
     barra.append(el("b", "", nome), med, ctl, bReagir, bDest, bCheia, bX);
     const fx = el("div", "fx-tile");
     fx.setAttribute("aria-hidden", "true");
+    const laser = el("canvas", "fx-laser");
+    fx.append(laser);
     const vu = el("div", "vu");
     vu.setAttribute("aria-hidden", "true");
     const vuI = el("i");
     vu.append(vuI);
     tile.append(video, mic, fx, espera, barra, vu);
-    Object.assign(t, { el: tile, video, mic, fx, med, ctl, bMudo, vol, bDest, vuI, textoEspera: caixa.querySelector("p") });
+    Object.assign(t, { el: tile, video, mic, fx, laser, tracos: [], rafTracos: 0, med, ctl, bMudo, vol, bDest, vuI, textoEspera: caixa.querySelector("p") });
 
-    // Clique direito sobre o vídeo envia um ping de partículas naquela coordenada.
-    tile.addEventListener("contextmenu", (ev) => {
-      if (ev.target.closest(".barra")) return;
-      ev.preventDefault();
+    // Clique direito aponta; segurar e arrastar com o botão direito desenha traço laser efêmero.
+    let desenhando = false, ultimoEnvio = 0, ultPt = null;
+    const coord = (ev) => {
       const rect = tile.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) return;
-      const x = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
-      const y = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
-      enviar({ t: "ping_tela", emissor, x, y });
+      if (rect.width <= 0 || rect.height <= 0) return null;
+      return {
+        x: Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width)),
+        y: Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height)),
+      };
+    };
+    tile.addEventListener("contextmenu", (ev) => {
+      if (!ev.target.closest(".barra")) ev.preventDefault();
     });
+    tile.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== 2 || ev.target.closest(".barra")) return;
+      const pt = coord(ev);
+      if (!pt) return;
+      desenhando = true;
+      ultPt = { x: ev.clientX, y: ev.clientY };
+      ultimoEnvio = performance.now();
+      enviar({ t: "ping_tela", emissor, x: pt.x, y: pt.y, traco: false, inicio: true });
+    });
+    tile.addEventListener("pointermove", (ev) => {
+      if (!desenhando || !(ev.buttons & 2)) { desenhando = false; return; }
+      const agora = performance.now();
+      if (agora - ultimoEnvio < 32) return;
+      if (ultPt && Math.hypot(ev.clientX - ultPt.x, ev.clientY - ultPt.y) < 4) return;
+      const pt = coord(ev);
+      if (!pt) return;
+      ultPt = { x: ev.clientX, y: ev.clientY };
+      ultimoEnvio = agora;
+      enviar({ t: "ping_tela", emissor, x: pt.x, y: pt.y, traco: true, inicio: false });
+    });
+    const pararDesenho = () => { desenhando = false; ultPt = null; };
+    tile.addEventListener("pointerup", pararDesenho);
+    tile.addEventListener("pointercancel", pararDesenho);
 
     bMudo.addEventListener("click", () => somDaTela(t, { mudo: !t.mudo }));
     vol.addEventListener("input", () => somDaTela(t, { volume: Number(vol.value) / 100, mudo: false }));
@@ -627,6 +718,7 @@
     if (est.destaque === emissor) est.destaque = null;
     t.video.srcObject = null;
     t.mic.srcObject = null;
+    if (t.rafTracos) { cancelAnimationFrame(t.rafTracos); t.rafTracos = 0; }
     if (t.vu) { cancelAnimationFrame(t.vu.pedido); try { t.vu.fonte.disconnect(); } catch (_) {} t.vu = null; }
     t.el.classList.add("sai");
     setTimeout(() => {

@@ -63,6 +63,10 @@ pub struct UltimaSala {
     pub expira: Option<u64>,
 }
 
+fn volume_padrao() -> f32 {
+    1.0
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PreferenciasTransmissao {
@@ -71,6 +75,9 @@ pub struct PreferenciasTransmissao {
     /// Programas escolhidos para o som (vazio = todos, menos o Discord e o próprio Bifrost).
     pub programas: Vec<String>,
     pub silenciado: bool,
+    /// Ganho do som da tela transmitida (`0.0..=1.5`, padrão `1.0`).
+    #[serde(default = "volume_padrao")]
+    pub volume: f32,
 }
 
 impl Default for PreferenciasTransmissao {
@@ -80,6 +87,7 @@ impl Default for PreferenciasTransmissao {
             qualidade: Qualidade::Automatica,
             programas: Vec::new(),
             silenciado: false,
+            volume: 1.0,
         }
     }
 }

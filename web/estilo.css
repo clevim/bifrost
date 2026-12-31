@@ -389,6 +389,7 @@ input[type="range"] { width: 84px; accent-color: var(--foco); }
 
 /* ---------- Ping na tela e reações ---------- */
 .fx-tile { position: absolute; inset: 0; pointer-events: none; overflow: hidden; z-index: 2; }
+.fx-laser { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 .ping-tela { position: absolute; transform: translate(-50%, -50%); animation: ping-fade 2.2s var(--sai) forwards; }
 .ping-anel { position: absolute; left: 0; top: 0; width: 16px; height: 16px; margin: -8px 0 0 -8px; border-radius: 50%; border: 2px solid var(--cor); box-shadow: 0 0 12px var(--cor); animation: ping-onda 1.4s var(--sai) forwards; }
 .ping-ponto { position: absolute; left: 0; top: 0; width: 10px; height: 10px; margin: -5px 0 0 -5px; border-radius: 50%; background: var(--cor); box-shadow: 0 0 0 2px rgba(255, 255, 255, .85); }

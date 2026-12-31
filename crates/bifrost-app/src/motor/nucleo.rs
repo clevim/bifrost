@@ -318,12 +318,16 @@ async fn laco(
                         nome,
                         x,
                         y,
+                        traco,
+                        inicio,
                     } => enviar(Evento::PingTela {
                         emissor,
                         de,
                         nome,
                         x,
                         y,
+                        traco,
+                        inicio,
                     }),
                     EventoEspectador::Reacao {
                         de,
@@ -387,8 +391,14 @@ async fn laco(
                             t.receptor.mudo(m);
                         }
                     }
-                    Comando::PingTela { emissor, x, y } => {
-                        esp.ping_tela(emissor, x, y);
+                    Comando::PingTela {
+                        emissor,
+                        x,
+                        y,
+                        traco,
+                        inicio,
+                    } => {
+                        esp.ping_tela(emissor, x, y, traco, inicio);
                     }
                     Comando::Reacao { alvo, tipo } => {
                         esp.reacao(alvo, tipo);
@@ -438,6 +448,9 @@ async fn laco(
                     }
                     Comando::Silenciar(m) => {
                         vaga_tela.enviar(CmdTx::Silenciar(m));
+                    }
+                    Comando::VolumeTransmissao(v) => {
+                        vaga_tela.enviar(CmdTx::Volume(v));
                     }
                     Comando::Conteudo(_) | Comando::Qualidade(_) => {
                         // valem para a próxima transmissão (a pipeline não troca no meio)
@@ -578,6 +591,7 @@ enum CmdTx {
     TrocarTela(Option<super::AlvoTela>),
     Programas(Vec<String>),
     Silenciar(bool),
+    Volume(f32),
 }
 
 fn selecao(programas: &[String]) -> Selecao {
@@ -597,10 +611,11 @@ pub fn fonte_de_teste() -> bool {
 /// Destino trocável dos blocos de áudio (para troca de tela a quente sem perder som).
 type DestinoAudio = Arc<Mutex<flume::Sender<BlocoAudio>>>;
 
-/// Liga o som à pipeline passando por um fio que mede o nível (VU) e silencia.
+/// Liga o som à pipeline passando por um fio que mede o nível (VU), aplica ganho e silencia.
 fn fio_do_som(
     blocos: flume::Receiver<BlocoAudio>,
     mudo: Arc<AtomicBool>,
+    volume: Arc<std::sync::atomic::AtomicU32>,
     vu_visivel: Arc<AtomicBool>,
     tx: flume::Sender<Evento>,
 ) -> (flume::Receiver<BlocoAudio>, DestinoAudio) {
@@ -615,11 +630,19 @@ fn fio_do_som(
             let mut ultimo_zero = true;
             while let Ok(mut b) = blocos.recv() {
                 let visivel = vu_visivel.load(Ordering::Relaxed);
-                if mudo.load(Ordering::Relaxed) {
+                let ganho = f32::from_bits(volume.load(Ordering::Relaxed)).clamp(0.0, 1.5);
+                if mudo.load(Ordering::Relaxed) || ganho <= 0.001 {
                     b.amostras.iter_mut().for_each(|a| *a = 0.0);
                     pico = 0.0;
-                } else if visivel {
-                    pico = b.amostras.iter().fold(pico, |m, a| m.max(a.abs()));
+                } else {
+                    if (ganho - 1.0).abs() > 0.005 {
+                        for a in &mut b.amostras {
+                            *a = (*a * ganho).clamp(-1.0, 1.0);
+                        }
+                    }
+                    if visivel {
+                        pico = b.amostras.iter().fold(pico, |m, a| m.max(a.abs()));
+                    }
                 }
                 if visivel {
                     n += 1;
@@ -893,6 +916,7 @@ struct Transmissao {
     /// O acesso à tela ou à câmera (no Linux, a sessão do portal).
     sessao: Option<captura::Sessao>,
     mudo: Arc<AtomicBool>,
+    volume: Arc<std::sync::atomic::AtomicU32>,
     parar_teste: Arc<AtomicBool>,
     resolucao: Option<(u32, u32)>,
     fps: u32,
@@ -913,6 +937,9 @@ async fn iniciar_transmissao(
 ) -> Result<Transmissao, String> {
     let teste = fonte_de_teste();
     let mudo = Arc::new(AtomicBool::new(p.silenciado));
+    let volume = Arc::new(std::sync::atomic::AtomicU32::new(
+        p.volume.clamp(0.0, 1.5).to_bits(),
+    ));
     let parar_teste = Arc::new(AtomicBool::new(false));
     let mut sessao = None;
     let resolucao;
@@ -965,6 +992,7 @@ async fn iniciar_transmissao(
         let (rx, dest) = fio_do_som(
             som_de_teste(parar_teste.clone()),
             mudo.clone(),
+            volume.clone(),
             vu_visivel.clone(),
             tx.clone(),
         );
@@ -977,6 +1005,7 @@ async fn iniciar_transmissao(
                 let (rx, dest) = fio_do_som(
                     c.blocos().clone(),
                     mudo.clone(),
+                    volume.clone(),
                     vu_visivel.clone(),
                     tx.clone(),
                 );
@@ -1150,6 +1179,7 @@ async fn iniciar_transmissao(
         destino_audio,
         sessao,
         mudo,
+        volume,
         parar_teste,
         resolucao,
         fps,
@@ -1376,6 +1406,10 @@ impl Transmissao {
                     }
                     Some(CmdTx::TrocarTela(_)) => {}
                     Some(CmdTx::Silenciar(m)) => self.mudo.store(m, Ordering::Relaxed),
+                    Some(CmdTx::Volume(v)) => {
+                        self.volume
+                            .store(v.clamp(0.0, 1.5).to_bits(), Ordering::Relaxed);
+                    }
                     Some(CmdTx::Programas(l)) => {
                         if let Some(c) = &self.captura {
                             c.mudar_selecao(selecao(&l));
@@ -1544,6 +1578,7 @@ mod testes {
                 },
                 programas: Vec::new(),
                 silenciado: false,
+                volume: 1.0,
             }));
             esperar("NoAr", |e| {
                 matches!(

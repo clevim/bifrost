@@ -99,13 +99,15 @@ pub enum EventoEspectador {
     Caiu {
         motivo: String,
     },
-    /// Alguém apontou um ponto (`x`, `y` em `0..=1`) na tela de `emissor`.
+    /// Alguém apontou um ponto (ou desenhou um traço efêmero) na tela de `emissor`.
     PingTela {
         emissor: PeerId,
         de: PeerId,
         nome: String,
         x: f32,
         y: f32,
+        traco: bool,
+        inicio: bool,
     },
     /// Reação enviada por alguém na sala.
     Reacao {
@@ -165,6 +167,8 @@ enum Comando {
         emissor: PeerId,
         x: f32,
         y: f32,
+        traco: bool,
+        inicio: bool,
     },
     Reacao {
         alvo: Option<PeerId>,
@@ -267,9 +271,15 @@ impl Espectador {
         })
     }
 
-    /// Aponta um ponto (`x`, `y` em `0.0..=1.0`) sobre a transmissão de `emissor`.
-    pub fn ping_tela(&self, emissor: PeerId, x: f32, y: f32) {
-        let _ = self.cmd.send(Comando::PingTela { emissor, x, y });
+    /// Aponta um ponto ou envia ponto de traço efêmero (`x`, `y` em `0.0..=1.0`) sobre `emissor`.
+    pub fn ping_tela(&self, emissor: PeerId, x: f32, y: f32, traco: bool, inicio: bool) {
+        let _ = self.cmd.send(Comando::PingTela {
+            emissor,
+            x,
+            y,
+            traco,
+            inicio,
+        });
     }
 
     /// Envia uma reação (`0..=4`) para a sala (opcionalmente direcionada a uma transmissão).
@@ -656,6 +666,8 @@ async fn sessao(
                         nome,
                         x,
                         y,
+                        traco,
+                        inicio,
                     } => avisar(
                         tx,
                         EventoEspectador::PingTela {
@@ -664,6 +676,8 @@ async fn sessao(
                             nome,
                             x,
                             y,
+                            traco,
+                            inicio,
                         },
                     ),
                     DoServidor::Reacao {
@@ -716,8 +730,20 @@ async fn sessao(
                         }
                     }
                 }
-                Some(Comando::PingTela { emissor, x, y }) => {
-                    saida.push(DoCliente::PingTela { emissor, x, y });
+                Some(Comando::PingTela {
+                    emissor,
+                    x,
+                    y,
+                    traco,
+                    inicio,
+                }) => {
+                    saida.push(DoCliente::PingTela {
+                        emissor,
+                        x,
+                        y,
+                        traco,
+                        inicio,
+                    });
                 }
                 Some(Comando::Reacao { alvo, tipo }) => {
                     saida.push(DoCliente::Reacao { alvo, tipo });

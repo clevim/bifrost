@@ -271,7 +271,7 @@ fn campo<'a>(
 fn entrada<'a>(app: &'a App, e: &'a Entrada) -> El<'a> {
     let pronto = !e.ocupado;
     let logo_topo: El<'a> = match LOGO_ENTRADA.as_ref() {
-        Some(h) => container(image(h.clone()).width(136).height(136))
+        Some(h) => container(image(h.clone()).width(204).height(137))
             .center_x(Fill)
             .into(),
         None => container(logo_canvas(app, 200.0, 134.0, false, None))
@@ -1415,7 +1415,7 @@ fn palco<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
     let area_video: El = responsive(move |tamanho: Size| layout_adaptativo(app, s, tamanho)).into();
     let dock = dock_inferior(app, s);
 
-    container(
+    let base = container(
         column![
             container(area_video).padding(10).width(Fill).height(Fill),
             container(dock)
@@ -1431,8 +1431,87 @@ fn palco<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
     )
     .width(Fill)
     .height(Fill)
-    .style(tema::palco)
-    .into()
+    .style(tema::palco);
+
+    if s.dimmer_som_aberto && s.eu.tela.no_ar() {
+        let tx = &app.cfg.transmissao;
+        let pct = if tx.silenciado {
+            "Mudo".to_string()
+        } else {
+            format!("{}%", (tx.volume * 100.0).round() as u32)
+        };
+        let cor_pct = if tx.silenciado {
+            tema::ERRO
+        } else if tx.volume > 1.05 {
+            tema::ALERTA
+        } else {
+            tema::GEADA
+        };
+        let dimmer = container(
+            column![
+                row![
+                    botao_icone(
+                        if tx.silenciado {
+                            &icones::MUDO
+                        } else {
+                            &icones::SOM
+                        },
+                        if tx.silenciado {
+                            "Ativar som da tela"
+                        } else {
+                            "Silenciar som da tela"
+                        },
+                        tx.silenciado,
+                        Message::Silenciar,
+                    ),
+                    text("Som da tela").size(12.5).font(tema::FONTE_600),
+                    space::horizontal(),
+                    text(pct)
+                        .size(12.5)
+                        .font(tema::FONTE_600)
+                        .color(cor_pct),
+                    botao_icone(
+                        &icones::X,
+                        "Fechar",
+                        false,
+                        Message::AlternarDimmerSom,
+                    ),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+                canvas(enfeites::DimmerVolume {
+                    valor: tx.volume,
+                    mudo: tx.silenciado,
+                    vu: s.eu.vu,
+                    reduzir: app.reduzir,
+                })
+                .width(268)
+                .height(34),
+            ]
+            .spacing(4),
+        )
+        .width(296)
+        .padding([8, 12])
+        .style(tema::painel_flutuante);
+
+        let camada_dimmer = column![
+            space::vertical(),
+            container(dimmer)
+                .padding(Padding {
+                    top: 0.0,
+                    right: 12.0,
+                    bottom: 64.0,
+                    left: 12.0,
+                })
+                .center_x(Fill),
+        ]
+        .width(Fill)
+        .height(Fill);
+
+        return stack![base, camada_dimmer].into();
+    }
+
+    base.into()
 }
 
 fn palco_grafo<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
@@ -1653,44 +1732,46 @@ fn palco_grafo<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
         .into()
 }
 
-/// Barra inferior flutuante compacta (no modo vídeo): ações rápidas + transmissões ao vivo.
+/// Barra inferior flutuante organizada por grupos: Tela | Câmera | Amigos ao vivo | Reações.
 fn dock_inferior<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
     let pode = s.pode_transmitir() && s.con == Conexao::NaSala;
     let tx = &app.cfg.transmissao;
+    let divisoria = || container(space().width(1).height(20)).style(tema::linha);
 
-    let mut r = row![
-        pilula_acao(
-            &icones::TELA,
-            if s.eu.tela.no_ar() {
-                "Parar tela"
-            } else if matches!(s.eu.tela.estado, EstadoEu::Abrindo(_)) {
-                "Cancelar tela"
-            } else {
-                "Tela"
-            },
-            s.eu.tela.ativo(),
-            tema::ERRO,
-            (pode || s.eu.tela.ativo()).then_some(Message::AlternarCompartilhar(Fonte::Tela)),
-        ),
-        pilula_acao(
-            &icones::CAM,
-            if s.eu.camera.no_ar() {
-                "Fechar câmera"
-            } else if matches!(s.eu.camera.estado, EstadoEu::Abrindo(_)) {
-                "Cancelar câmera"
-            } else {
-                "Câmera"
-            },
-            s.eu.camera.ativo(),
-            tema::ERRO,
-            (pode || s.eu.camera.ativo()).then_some(Message::AlternarCompartilhar(Fonte::Camera)),
-        ),
-    ]
-    .spacing(6)
+    // Grupo 1: Sua tela (ligar/parar + ocultar/mostrar prévia + trocar janela + volume)
+    let mut grupo_tela = row![pilula_acao(
+        &icones::TELA,
+        if s.eu.tela.no_ar() {
+            "Parar tela"
+        } else if matches!(s.eu.tela.estado, EstadoEu::Abrindo(_)) {
+            "Cancelar"
+        } else {
+            "Tela"
+        },
+        s.eu.tela.ativo(),
+        tema::ERRO,
+        (pode || s.eu.tela.ativo()).then_some(Message::AlternarCompartilhar(Fonte::Tela)),
+    )]
+    .spacing(5)
     .align_y(Alignment::Center);
 
     if s.eu.tela.no_ar() {
-        r = r
+        let vendo_tela = s.motor.vista_propria(Fonte::Tela).is_some();
+        grupo_tela = grupo_tela
+            .push(botao_icone(
+                if vendo_tela {
+                    &icones::OLHO
+                } else {
+                    &icones::OLHO_FECHADO
+                },
+                if vendo_tela {
+                    "Ocultar sua tela"
+                } else {
+                    "Mostrar sua tela"
+                },
+                vendo_tela,
+                Message::VerPropria(Fonte::Tela, !vendo_tela),
+            ))
             .push(botao_icone(
                 &icones::TROCAR,
                 "Trocar tela / janela sem derrubar a live",
@@ -1704,23 +1785,62 @@ fn dock_inferior<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
                     &icones::SOM
                 },
                 if tx.silenciado {
-                    "Voltar som da tela"
+                    "Volume da tela (mudo)"
                 } else {
-                    "Silenciar som da tela"
+                    "Ajustar volume da tela"
                 },
-                tx.silenciado,
-                Message::Silenciar,
+                s.dimmer_som_aberto || tx.silenciado,
+                Message::AlternarDimmerSom,
             ));
     }
 
-    // Separador e pílulas das transmissões ao vivo dos outros (1 clique abre/fecha)
+    // Grupo 2: Sua câmera (ligar/fechar + ocultar/mostrar prévia)
+    let mut grupo_cam = row![pilula_acao(
+        &icones::CAM,
+        if s.eu.camera.no_ar() {
+            "Fechar câm"
+        } else if matches!(s.eu.camera.estado, EstadoEu::Abrindo(_)) {
+            "Cancelar"
+        } else {
+            "Câmera"
+        },
+        s.eu.camera.ativo(),
+        tema::ERRO,
+        (pode || s.eu.camera.ativo()).then_some(Message::AlternarCompartilhar(Fonte::Camera)),
+    )]
+    .spacing(5)
+    .align_y(Alignment::Center);
+
+    if s.eu.camera.no_ar() {
+        let vendo_cam = s.motor.vista_propria(Fonte::Camera).is_some();
+        grupo_cam = grupo_cam.push(botao_icone(
+            if vendo_cam {
+                &icones::OLHO
+            } else {
+                &icones::OLHO_FECHADO
+            },
+            if vendo_cam {
+                "Ocultar sua câmera"
+            } else {
+                "Mostrar sua câmera"
+            },
+            vendo_cam,
+            Message::VerPropria(Fonte::Camera, !vendo_cam),
+        ));
+    }
+
+    let mut r = row![grupo_tela, divisoria(), grupo_cam]
+        .spacing(10)
+        .align_y(Alignment::Center);
+
+    // Grupo 3: Transmissões ao vivo dos outros (1 clique abre/fecha)
     let outras: Vec<_> = s.outras().collect();
     if !outras.is_empty() {
-        r = r.push(container(space().width(1).height(18)).style(tema::linha));
+        let mut grupo_outros = row![].spacing(6).align_y(Alignment::Center);
         for (emissor, t) in outras {
             let cor = tema::cor_de(&s.dono(*emissor).to_string());
             let vendo = s.assistindo(*emissor);
-            r = r.push(pilula_acao(
+            grupo_outros = grupo_outros.push(pilula_acao(
                 if t.camera {
                     &icones::CAM
                 } else {
@@ -1736,8 +1856,10 @@ fn dock_inferior<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
                 }),
             ));
         }
+        r = r.push(divisoria()).push(grupo_outros);
     }
 
+    // Grupo 4: Reações rápidas
     if s.con == Conexao::NaSala {
         let alvo_reacao = match s.destaque {
             Some(AlvoTile::Remoto(e)) => Some(e),
@@ -1749,13 +1871,11 @@ fn dock_inferior<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
                 .map(|t| t.emissor)
                 .or(s.eu.tela.meu_emissor),
         };
-        r = r
-            .push(container(space().width(1).height(18)).style(tema::linha))
-            .push(botoes_reacao(alvo_reacao));
+        r = r.push(divisoria()).push(botoes_reacao(alvo_reacao));
     }
 
     container(r)
-        .padding([6, 10])
+        .padding([7, 14])
         .style(tema::barra_flutuante)
         .into()
 }
@@ -2483,10 +2603,13 @@ fn envolver_tile<'a>(
                 .iter()
                 .filter(|p| p.emissor == em)
                 .map(|p| enfeites::PingOverlay {
+                    de: p.de,
                     nome: p.nome.clone(),
                     cor: p.cor,
                     x: p.x,
                     y: p.y,
+                    traco: p.traco,
+                    inicio: p.inicio,
                     criado: p.criado,
                 })
                 .collect()

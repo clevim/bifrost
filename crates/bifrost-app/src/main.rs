@@ -188,8 +188,12 @@ pub enum Message {
     Miniatura(motor::AlvoTela, Option<iced::widget::image::Handle>),
     EscolherTela(motor::AlvoTela),
     FecharTelas,
-    /// Apontar um ponto na tela (`emissor`, `x`, `y` em `0..=1`) com partículas.
-    PingTela(motor::PeerId, f32, f32),
+    /// Apontar um ponto ou traço efêmero (`emissor`, `x`, `y`, `traco`, `inicio`).
+    PingTela(motor::PeerId, f32, f32, bool, bool),
+    /// Abrir/fechar o dimmer de volume do som da tela na barra inferior.
+    AlternarDimmerSom,
+    /// Ajustar volume (0.0..=1.5) do som da tela transmitida.
+    VolumeTransmissao(f32),
     /// Enviar reação (0..=4) na sala ou para uma transmissão.
     EnviarReacao(Option<motor::PeerId>, u8),
     /// Atalho de teclado (`1`..`5`) para reação rápida no alvo em destaque.
@@ -533,7 +537,7 @@ impl App {
         }
         let vu_visivel = !self.minimizada
             && s.cheia.is_none()
-            && (s.ajustes_abertos || (self.focada && mostrar_grafo));
+            && (s.ajustes_abertos || s.dimmer_som_aberto || (self.focada && mostrar_grafo));
         s.motor.definir_vu_visivel(vu_visivel);
     }
 
@@ -696,6 +700,10 @@ impl App {
                         );
                     }
                     if s.editando_nome.take().is_some() {
+                        return Task::none();
+                    }
+                    if s.dimmer_som_aberto {
+                        s.dimmer_som_aberto = false;
                         return Task::none();
                     }
                     if s.ajustes_abertos {
@@ -1089,18 +1097,23 @@ impl App {
                 nome,
                 x,
                 y,
+                traco,
+                inicio,
             } => {
                 let cor = tema::cor_de(&de.to_string());
                 s.pings.push(sala::PingTela {
                     emissor,
+                    de,
                     nome,
                     cor,
                     x,
                     y,
+                    traco,
+                    inicio,
                     criado: agora,
                 });
-                if s.pings.len() > 24 {
-                    let excesso = s.pings.len() - 24;
+                if s.pings.len() > 240 {
+                    let excesso = s.pings.len() - 240;
                     s.pings.drain(..excesso);
                 }
             }
@@ -1229,6 +1242,7 @@ impl App {
                 }
                 if fonte == Fonte::Tela {
                     s.eu.vu = 0.0;
+                    s.dimmer_som_aberto = false;
                 }
                 let alvo = AlvoTile::Propria(fonte);
                 if s.destaque == Some(alvo) {
@@ -1330,8 +1344,30 @@ impl App {
                 s.trocando_tela = false;
                 Task::none()
             }
-            Message::PingTela(emissor, x, y) => {
-                s.motor.enviar(Comando::PingTela { emissor, x, y });
+            Message::PingTela(emissor, x, y, traco, inicio) => {
+                s.motor.enviar(Comando::PingTela {
+                    emissor,
+                    x,
+                    y,
+                    traco,
+                    inicio,
+                });
+                Task::none()
+            }
+            Message::AlternarDimmerSom => {
+                s.dimmer_som_aberto = !s.dimmer_som_aberto;
+                Task::none()
+            }
+            Message::VolumeTransmissao(v) => {
+                let v = v.clamp(0.0, 1.5);
+                cfg_tx.volume = v;
+                let novo_mudo = v <= 0.001;
+                if cfg_tx.silenciado != novo_mudo {
+                    cfg_tx.silenciado = novo_mudo;
+                    s.motor.enviar(Comando::Silenciar(novo_mudo));
+                }
+                s.motor.enviar(Comando::VolumeTransmissao(v));
+                salvar = true;
                 Task::none()
             }
             Message::EnviarReacao(alvo, tipo) => {
@@ -1398,6 +1434,10 @@ impl App {
             }
             Message::Silenciar => {
                 cfg_tx.silenciado = !cfg_tx.silenciado;
+                if !cfg_tx.silenciado && cfg_tx.volume <= 0.01 {
+                    cfg_tx.volume = 1.0;
+                    s.motor.enviar(Comando::VolumeTransmissao(1.0));
+                }
                 s.motor.enviar(Comando::Silenciar(cfg_tx.silenciado));
                 salvar = true;
                 Task::none()
@@ -1803,6 +1843,7 @@ impl App {
                 qualidade: cfg_tx.qualidade,
                 programas: cfg_tx.programas.clone(),
                 silenciado: cfg_tx.silenciado,
+                volume: cfg_tx.volume,
             }));
         }
     }

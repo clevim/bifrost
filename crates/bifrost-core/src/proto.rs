@@ -78,11 +78,15 @@ pub enum DoCliente {
     PedirChaveDe {
         emissor: PeerId,
     },
-    /// Apontar um ponto na tela transmitida por `emissor` (`x`, `y` em `0.0..=1.0`).
+    /// Apontar um ponto (ou desenhar traço efêmero) na tela transmitida por `emissor` (`x`, `y` em `0.0..=1.0`).
     PingTela {
         emissor: PeerId,
         x: f32,
         y: f32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        traco: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        inicio: bool,
     },
     /// Reação rápida (0..=4), opcionalmente direcionada a uma transmissão `alvo`.
     Reacao {
@@ -157,13 +161,17 @@ pub enum DoServidor {
         rota: Rota,
         reserva: Option<Rota>,
     },
-    /// Alguém apontou um ponto (`x`, `y` em `0.0..=1.0`) na transmissão de `emissor`.
+    /// Alguém apontou um ponto (ou desenhou um traço efêmero) na transmissão de `emissor`.
     PingTela {
         emissor: PeerId,
         de: PeerId,
         nome: String,
         x: f32,
         y: f32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        traco: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        inicio: bool,
     },
     /// Reação enviada por `de` (opcionalmente para a transmissão `alvo`).
     Reacao {
@@ -308,6 +316,8 @@ mod testes {
                 emissor: 1,
                 x: 0.5,
                 y: 0.5,
+                traco: false,
+                inicio: false,
             },
             DoCliente::Reacao {
                 alvo: Some(1),
@@ -364,6 +374,8 @@ mod testes {
                 nome: String::new(),
                 x: 0.5,
                 y: 0.5,
+                traco: false,
+                inicio: false,
             },
             DoServidor::Reacao {
                 de: 2,

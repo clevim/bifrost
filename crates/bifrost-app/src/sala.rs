@@ -80,14 +80,17 @@ pub struct JanelaSolta {
     pub moldura_limpa: bool,
 }
 
-/// Ping de partículas apontado sobre uma transmissão (`x`, `y` em `0..=1`).
+/// Ping ou ponto de traço efêmero (laser pointer) sobre uma transmissão (`x`, `y` em `0..=1`).
 #[derive(Debug, Clone)]
 pub struct PingTela {
     pub emissor: PeerId,
+    pub de: PeerId,
     pub nome: String,
     pub cor: iced::Color,
     pub x: f32,
     pub y: f32,
+    pub traco: bool,
+    pub inicio: bool,
     pub criado: Instant,
 }
 
@@ -221,6 +224,8 @@ pub struct Sala {
     pub qualidades_abertas: bool,
     /// Painel flutuante de ajustes (som, qualidade, nome, trocar sala).
     pub ajustes_abertos: bool,
+    /// Popover flutuante do dimmer de volume do som da tela na barra inferior.
+    pub dimmer_som_aberto: bool,
     /// Força mostrar o grafo interativo no palco mesmo com tiles abertos.
     pub ver_grafo: bool,
     /// Tira lateral/inferior de câmeras quando há telas abertas.
@@ -270,6 +275,7 @@ impl Sala {
             trocando_tela: false,
             qualidades_abertas: false,
             ajustes_abertos: false,
+            dimmer_som_aberto: false,
             ver_grafo: false,
             tira_cameras_aberta: true,
             editando_nome: None,

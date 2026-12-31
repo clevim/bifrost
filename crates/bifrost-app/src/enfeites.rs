@@ -238,13 +238,16 @@ impl<M> canvas::Program<M> for Vu {
     }
 }
 
-/// Ping de partículas exibido sobre um vídeo.
+/// Ping ou ponto de traço efêmero (laser pointer) exibido sobre um vídeo.
 #[derive(Debug, Clone)]
 pub struct PingOverlay {
+    pub de: PeerId,
     pub nome: String,
     pub cor: Color,
     pub x: f32,
     pub y: f32,
+    pub traco: bool,
+    pub inicio: bool,
     pub criado: Instant,
 }
 
@@ -258,13 +261,23 @@ pub struct ReacaoOverlay {
     pub criado: Instant,
 }
 
-pub const DURACAO_PING_S: f32 = 2.2;
+pub const DURACAO_PING_S: f32 = 2.4;
 pub const DURACAO_REACAO_S: f32 = 2.6;
+
+/// Estado local do ponteiro laser (arraste com botão direito sobre um tile).
+#[derive(Debug, Default)]
+pub struct EstadoOverlay {
+    desenhando: bool,
+    ultimo_envio: Option<Instant>,
+    ultimo_ponto: Option<Point>,
+}
 
 /// Camada leve sobre cada tile de vídeo:
 /// - clique direito aponta um ponto na tela (`Message::PingTela`);
+/// - segurar e arrastar com o botão direito desenha um traço luminoso (laser pointer) que
+///   vai sumindo aos poucos para todos na sala;
 /// - clique esquerdo em janela PiP sem moldura permite arrastar a janela (`Message::ArrastarJanela`);
-/// - só pede redesenho enquanto há algum ping ou reação ativa (custo zero ocioso).
+/// - só pede redesenho enquanto há algum ping, traço ou reação ativa (custo zero ocioso).
 #[derive(Debug, Clone)]
 pub struct OverlayTile {
     pub emissor_ping: Option<PeerId>,
@@ -275,12 +288,69 @@ pub struct OverlayTile {
     pub reduzir: bool,
 }
 
+/// Halo luminoso macio em camadas concêntricas (suave em MSAA/PreMultiplied, sem rebarbas).
+fn desenhar_halo(f: &mut Frame, centro: Point, raio: f32, cor: Color, alfa: f32) {
+    if raio <= 0.5 || alfa <= 0.005 {
+        return;
+    }
+    for (escala, peso) in [(1.0, 0.14), (0.72, 0.22), (0.46, 0.34), (0.24, 0.48)] {
+        f.fill(&Path::circle(centro, raio * escala), tema::alfa(cor, alfa * peso));
+    }
+}
+
+fn misturar(a: Color, b: Color, t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    Color {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a + (b.a - a.a) * t,
+    }
+}
+
+/// Desenha uma tag limpa de nome sem borda dupla degenerada (evita rebarbas brancas em MSAA/PreMultiplied).
+fn desenhar_tag_nome(
+    f: &mut Frame,
+    nome: &str,
+    cor: Color,
+    ancora: Point,
+    limites: Rectangle,
+    fade: f32,
+) {
+    if nome.is_empty() || fade <= 0.02 {
+        return;
+    }
+    let largura = (nome.chars().count() as f32 * 7.2 + 24.0).clamp(48.0, 184.0);
+    let altura = 22.0;
+    let tx = (ancora.x + 14.0).min((limites.width - largura - 8.0).max(8.0));
+    let ty = (ancora.y - 11.0).clamp(8.0, (limites.height - altura - 8.0).max(8.0));
+    // Raio 6.5 (< altura/2) e sem stroke colado no mesmo path: zero artefato de tesselação.
+    f.fill(
+        &Path::rounded_rectangle(Point::new(tx, ty), Size::new(largura, altura), 6.5.into()),
+        tema::alfa(tema::CHAO, 0.88 * fade),
+    );
+    // Pontinho luminoso da cor do autor à esquerda do nome
+    let ponto = Point::new(tx + 10.0, ty + altura * 0.5);
+    desenhar_halo(f, ponto, 5.5, cor, 0.55 * fade);
+    f.fill(&Path::circle(ponto, 2.8), tema::alfa(cor, 0.95 * fade));
+    f.fill_text(Text {
+        content: nome.to_string(),
+        position: Point::new(tx + 18.0, ty + altura * 0.5),
+        color: tema::alfa(tema::GEADA, 0.96 * fade),
+        size: 11.5.into(),
+        font: tema::FONTE_600,
+        align_x: text::Alignment::Left,
+        align_y: alignment::Vertical::Center,
+        ..Text::default()
+    });
+}
+
 impl canvas::Program<Message> for OverlayTile {
-    type State = ();
+    type State = EstadoOverlay;
 
     fn update(
         &self,
-        _: &mut (),
+        estado: &mut EstadoOverlay,
         evento: &Event,
         limites: Rectangle,
         cursor: mouse::Cursor,
@@ -292,9 +362,46 @@ impl canvas::Program<Message> for OverlayTile {
                 if limites.width > 1.0 && limites.height > 1.0 {
                     let x = (p.x / limites.width).clamp(0.0, 1.0);
                     let y = (p.y / limites.height).clamp(0.0, 1.0);
+                    estado.desenhando = true;
+                    estado.ultimo_ponto = Some(p);
+                    estado.ultimo_envio = Some(Instant::now());
                     return Some(
-                        canvas::Action::publish(Message::PingTela(emissor, x, y)).and_capture(),
+                        canvas::Action::publish(Message::PingTela(emissor, x, y, false, true))
+                            .and_capture(),
                     );
+                }
+                None
+            }
+            Event::Mouse(mouse::Event::CursorMoved { .. }) if estado.desenhando => {
+                let emissor = self.emissor_ping?;
+                let p = cursor.position_in(limites)?;
+                if limites.width <= 1.0 || limites.height <= 1.0 {
+                    return None;
+                }
+                let agora = Instant::now();
+                let longe = estado
+                    .ultimo_ponto
+                    .is_none_or(|a| (p.x - a.x).hypot(p.y - a.y) >= 4.0);
+                let tempo_ok = estado
+                    .ultimo_envio
+                    .is_none_or(|t| agora.saturating_duration_since(t) >= Duration::from_millis(28));
+                if longe && tempo_ok {
+                    estado.ultimo_ponto = Some(p);
+                    estado.ultimo_envio = Some(agora);
+                    let x = (p.x / limites.width).clamp(0.0, 1.0);
+                    let y = (p.y / limites.height).clamp(0.0, 1.0);
+                    return Some(
+                        canvas::Action::publish(Message::PingTela(emissor, x, y, true, false))
+                            .and_capture(),
+                    );
+                }
+                None
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)) => {
+                if estado.desenhando {
+                    estado.desenhando = false;
+                    estado.ultimo_ponto = None;
+                    return Some(canvas::Action::capture());
                 }
                 None
             }
@@ -333,7 +440,7 @@ impl canvas::Program<Message> for OverlayTile {
 
     fn draw(
         &self,
-        _: &(),
+        _: &EstadoOverlay,
         renderer: &Renderer,
         _: &Theme,
         limites: Rectangle,
@@ -342,81 +449,131 @@ impl canvas::Program<Message> for OverlayTile {
         let agora = Instant::now();
         let mut f = Frame::new(renderer, limites.size());
 
-        // 1. Pings na tela (anéis aurora expansivos + faíscas orbitando + nome)
-        for p in &self.pings {
+        // 1a. Traços efêmeros (laser pointer com botão direito) agrupados por autor.
+        // Mantemos o último ponto visto de cada autor para conectar segmentos contínuos.
+        let mut ultimo_por_autor: std::collections::HashMap<PeerId, (Point, Instant, bool, Color, &str)> =
+            std::collections::HashMap::new();
+        let mut pontas_vivas: std::collections::HashMap<PeerId, (Point, f32, Color, &str)> =
+            std::collections::HashMap::new();
+        // Autores que têm pelo menos um segmento de traço ativo (para não mostrar ping duplicado).
+        let mut tem_traco_no_inicio: std::collections::HashSet<usize> =
+            std::collections::HashSet::new();
+
+        for (idx, p) in self.pings.iter().enumerate() {
+            let idade = movimento::decorrido(p.criado, agora);
+            if idade >= DURACAO_PING_S {
+                continue;
+            }
+            let pt = Point::new(
+                p.x.clamp(0.0, 1.0) * limites.width,
+                p.y.clamp(0.0, 1.0) * limites.height,
+            );
+            let u = (idade / DURACAO_PING_S).clamp(0.0, 1.0);
+            let fade = (1.0 - u).powf(1.55);
+
+            if p.traco && !p.inicio {
+                if let Some((ant, t_ant, _, cor, _)) = ultimo_por_autor.get(&p.de) {
+                    let dt = p.criado.saturating_duration_since(*t_ant).as_secs_f32();
+                    if dt < 0.45 {
+                        // Marca o ponto inicial anterior deste autor para evitar sobreposição.
+                        for j in (0..idx).rev() {
+                            if self.pings[j].de == p.de {
+                                if !self.pings[j].traco {
+                                    tem_traco_no_inicio.insert(j);
+                                }
+                                break;
+                            }
+                        }
+                        let seg = Path::line(*ant, pt);
+                        // Halo externo suave
+                        f.stroke(
+                            &seg,
+                            Stroke::default()
+                                .with_color(tema::alfa(*cor, 0.28 * fade))
+                                .with_width(9.5 * (0.35 + 0.65 * fade))
+                                .with_line_cap(canvas::LineCap::Round)
+                                .with_line_join(canvas::LineJoin::Round),
+                        );
+                        // Núcleo laser luminoso
+                        let nucleo = misturar(*cor, tema::GEADA, 0.55);
+                        f.stroke(
+                            &seg,
+                            Stroke::default()
+                                .with_color(tema::alfa(nucleo, 0.94 * fade))
+                                .with_width(3.2 * (0.35 + 0.65 * fade))
+                                .with_line_cap(canvas::LineCap::Round)
+                                .with_line_join(canvas::LineJoin::Round),
+                        );
+                    }
+                }
+                pontas_vivas.insert(p.de, (pt, fade, p.cor, p.nome.as_str()));
+            }
+            ultimo_por_autor.insert(p.de, (pt, p.criado, p.traco, p.cor, p.nome.as_str()));
+        }
+
+        // Ponteira luminosa na ponta de cada laser pointer ativo
+        for (_, (pt, fade, cor, nome)) in pontas_vivas {
+            let r_halo = 18.0 * (0.5 + 0.5 * fade);
+            desenhar_halo(&mut f, pt, r_halo, cor, 0.62 * fade);
+            f.fill(
+                &Path::circle(pt, 3.6 * (0.4 + 0.6 * fade)),
+                tema::alfa(tema::GEADA, 0.95 * fade),
+            );
+            desenhar_tag_nome(&mut f, nome, cor, pt, limites, fade);
+        }
+
+        // 1b. Pings de clique simples (sem traço arrastado): glow radial liso + anéis suaves + partículas
+        for (idx, p) in self.pings.iter().enumerate() {
+            if p.traco || tem_traco_no_inicio.contains(&idx) {
+                continue;
+            }
             let idade = movimento::decorrido(p.criado, agora);
             if idade >= DURACAO_PING_S {
                 continue;
             }
             let u = (idade / DURACAO_PING_S).clamp(0.0, 1.0);
-            let fade = if u < 0.12 {
-                u / 0.12
+            let fade = if u < 0.1 {
+                u / 0.1
             } else {
-                (1.0 - ((u - 0.12) / 0.88)).powi(2)
+                (1.0 - ((u - 0.1) / 0.9)).powi(2)
             };
             let cx = p.x.clamp(0.0, 1.0) * limites.width;
             let cy = p.y.clamp(0.0, 1.0) * limites.height;
             let c = Point::new(cx, cy);
 
+            // Glow central macio na GPU (zero serrilhado)
+            let r_glow = 22.0 + movimento::sai(u) * 14.0;
+            desenhar_halo(&mut f, c, r_glow, p.cor, 0.52 * fade);
+
             for onda in 0..2 {
-                let lu = ((u * 1.35) - onda as f32 * 0.22).clamp(0.0, 1.0);
+                let lu = ((u * 1.32) - onda as f32 * 0.24).clamp(0.0, 1.0);
                 if lu <= 0.0 || lu >= 1.0 {
                     continue;
                 }
                 let r = 8.0 + movimento::sai(lu) * 44.0;
-                let a = (1.0 - lu) * (1.0 - lu) * 0.78 * fade;
+                let a = (1.0 - lu) * (1.0 - lu) * 0.72 * fade;
                 f.stroke(
                     &Path::circle(c, r),
                     Stroke::default()
                         .with_color(tema::alfa(p.cor, a))
-                        .with_width(2.2 * (1.0 - 0.45 * lu)),
+                        .with_width(2.0 * (1.0 - 0.4 * lu))
+                        .with_line_cap(canvas::LineCap::Round),
                 );
             }
-            f.fill(&Path::circle(c, 5.5), tema::alfa(p.cor, 0.9 * fade));
-            f.fill(&Path::circle(c, 2.5), tema::alfa(tema::GEADA, 0.95 * fade));
+            f.fill(&Path::circle(c, 4.6), tema::alfa(p.cor, 0.92 * fade));
+            f.fill(&Path::circle(c, 2.2), tema::alfa(tema::GEADA, 0.96 * fade));
 
             if !self.reduzir {
-                let mut graos = canvas::path::Builder::new();
                 for k in 0..8 {
-                    let ang = TAU * k as f32 / 8.0 + idade * 2.4;
-                    let rr = 10.0 + movimento::sai(u) * (24.0 + (k % 3) as f32 * 7.0);
+                    let ang = TAU * k as f32 / 8.0 + idade * 2.2;
+                    let rr = 11.0 + movimento::sai(u) * (24.0 + (k % 3) as f32 * 7.0);
                     let pt = Point::new(c.x + ang.cos() * rr, c.y + ang.sin() * rr);
-                    graos.circle(pt, (2.4 - u * 1.4).max(0.6));
+                    let rp = (5.2 - u * 2.6).max(2.0);
+                    desenhar_halo(&mut f, pt, rp, p.cor, 0.85 * fade);
                 }
-                f.fill(&graos.build(), tema::alfa(p.cor, 0.85 * fade));
             }
 
-            let largura_tag = (p.nome.chars().count() as f32 * 7.2 + 16.0).clamp(42.0, 180.0);
-            let tx = (cx + 14.0).min((limites.width - largura_tag - 8.0).max(8.0));
-            let ty = (cy - 12.0).clamp(8.0, (limites.height - 28.0).max(8.0));
-            f.fill(
-                &Path::rounded_rectangle(
-                    Point::new(tx, ty),
-                    Size::new(largura_tag, 22.0),
-                    11.0.into(),
-                ),
-                tema::alfa(tema::CHAO, 0.82 * fade),
-            );
-            f.stroke(
-                &Path::rounded_rectangle(
-                    Point::new(tx, ty),
-                    Size::new(largura_tag, 22.0),
-                    11.0.into(),
-                ),
-                Stroke::default()
-                    .with_color(tema::alfa(p.cor, 0.72 * fade))
-                    .with_width(1.2),
-            );
-            f.fill_text(Text {
-                content: p.nome.clone(),
-                position: Point::new(tx + largura_tag * 0.5, ty + 11.0),
-                color: tema::alfa(tema::GEADA, 0.96 * fade),
-                size: 11.5.into(),
-                font: tema::FONTE_600,
-                align_x: text::Alignment::Center,
-                align_y: alignment::Vertical::Center,
-                ..Text::default()
-            });
+            desenhar_tag_nome(&mut f, &p.nome, p.cor, c, limites, fade);
         }
 
         // 2. Reações subindo no canto direito do vídeo
@@ -563,6 +720,312 @@ pub fn desenhar_simbolo_reacao(f: &mut Frame, c: Point, r: f32, tipo: u8, cor: C
                 );
             });
             f.fill(&p, cor);
+        }
+    }
+}
+
+/// Faísca emitida ao arrastar o dimmer de volume.
+#[derive(Debug, Clone)]
+struct FaiscaDimmer {
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    vida: f32,
+    cor: Color,
+}
+
+#[derive(Debug, Default)]
+pub struct EstadoDimmer {
+    arrastando: bool,
+    hover: bool,
+    fase: f32,
+    ultimo: Option<Instant>,
+    faiscas: Vec<FaiscaDimmer>,
+}
+
+/// Barra de volume customizada com partículas reativas ao VU e ao arraste (`0%..=150%`).
+#[derive(Debug, Clone, Copy)]
+pub struct DimmerVolume {
+    pub valor: f32,
+    pub mudo: bool,
+    pub vu: f32,
+    pub reduzir: bool,
+}
+
+impl DimmerVolume {
+    const MAX: f32 = 1.5;
+    const MARGEM: f32 = 12.0;
+
+    fn valor_em(limites: Rectangle, x: f32) -> f32 {
+        let util = (limites.width - Self::MARGEM * 2.0).max(1.0);
+        let frac = ((x - Self::MARGEM) / util).clamp(0.0, 1.0);
+        (frac * Self::MAX * 20.0).round() / 20.0
+    }
+
+    fn cor_em(frac: f32) -> Color {
+        let f = frac.clamp(0.0, 1.0);
+        if f < 0.35 {
+            misturar(tema::CORES[3], tema::CORES[2], f / 0.35)
+        } else if f < 0.72 {
+            misturar(tema::CORES[2], tema::CORES[1], (f - 0.35) / 0.37)
+        } else {
+            misturar(tema::CORES[1], tema::CORES[0], (f - 0.72) / 0.28)
+        }
+    }
+}
+
+impl EstadoDimmer {
+    fn emitir(&mut self, x: f32, y: f32, frac: f32) {
+        let cor = DimmerVolume::cor_em(frac);
+        for k in 0..3 {
+            let s = self.fase * 13.7 + k as f32 * 2.13;
+            let ang = (s.sin() * 1.4) - std::f32::consts::FRAC_PI_2;
+            let vel = 24.0 + (s.cos().abs()) * 36.0;
+            self.faiscas.push(FaiscaDimmer {
+                x,
+                y,
+                vx: ang.cos() * vel,
+                vy: ang.sin() * vel * 0.75,
+                vida: 1.0,
+                cor,
+            });
+        }
+        if self.faiscas.len() > 28 {
+            let excesso = self.faiscas.len() - 28;
+            self.faiscas.drain(..excesso);
+        }
+    }
+}
+
+impl canvas::Program<Message> for DimmerVolume {
+    type State = EstadoDimmer;
+
+    fn update(
+        &self,
+        estado: &mut EstadoDimmer,
+        evento: &Event,
+        limites: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<canvas::Action<Message>> {
+        match evento {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                let p = cursor.position_in(limites)?;
+                estado.arrastando = true;
+                let novo = Self::valor_em(limites, p.x);
+                if !self.reduzir {
+                    estado.emitir(p.x, limites.height * 0.5, novo / Self::MAX);
+                }
+                Some(canvas::Action::publish(Message::VolumeTransmissao(novo)).and_capture())
+            }
+            Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                estado.hover = cursor.position_in(limites).is_some();
+                if estado.arrastando {
+                    if let Some(p) = cursor.position() {
+                        let local_x = p.x - limites.x;
+                        let novo = Self::valor_em(limites, local_x);
+                        if !self.reduzir {
+                            let clamped = local_x.clamp(Self::MARGEM, limites.width - Self::MARGEM);
+                            estado.emitir(clamped, limites.height * 0.5, novo / Self::MAX);
+                        }
+                        return Some(
+                            canvas::Action::publish(Message::VolumeTransmissao(novo)).and_capture(),
+                        );
+                    }
+                }
+                None
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                if estado.arrastando {
+                    estado.arrastando = false;
+                    return Some(canvas::Action::capture());
+                }
+                None
+            }
+            Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
+                let p = cursor.position_in(limites)?;
+                let passo = match delta {
+                    mouse::ScrollDelta::Lines { y, .. } => y.signum() * 0.05,
+                    mouse::ScrollDelta::Pixels { y, .. } => y.signum() * 0.05,
+                };
+                if passo.abs() > 0.0 {
+                    let atual = if self.mudo { 0.0 } else { self.valor };
+                    let novo = (atual + passo).clamp(0.0, Self::MAX);
+                    if !self.reduzir {
+                        estado.emitir(p.x, limites.height * 0.5, novo / Self::MAX);
+                    }
+                    return Some(
+                        canvas::Action::publish(Message::VolumeTransmissao(novo)).and_capture(),
+                    );
+                }
+                None
+            }
+            Event::Window(window::Event::RedrawRequested(agora)) => {
+                let dt = estado
+                    .ultimo
+                    .map(|u| agora.saturating_duration_since(u).as_secs_f32().min(0.05))
+                    .unwrap_or(1.0 / 60.0);
+                estado.ultimo = Some(*agora);
+                let ativo = !self.mudo && self.valor > 0.005;
+                if !self.reduzir {
+                    let vel = 1.1 + self.vu * 2.6 + if estado.arrastando { 1.4 } else { 0.0 };
+                    estado.fase += dt * vel;
+                    for f in &mut estado.faiscas {
+                        f.x += f.vx * dt;
+                        f.y += f.vy * dt;
+                        f.vy += 40.0 * dt;
+                        f.vida -= dt * 2.4;
+                    }
+                    estado.faiscas.retain(|f| f.vida > 0.0);
+                    if ativo || !estado.faiscas.is_empty() || estado.arrastando {
+                        return Some(canvas::Action::request_redraw_at(
+                            *agora + crate::particulas::ate_o_proximo(60.0),
+                        ));
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn draw(
+        &self,
+        estado: &EstadoDimmer,
+        renderer: &Renderer,
+        _: &Theme,
+        limites: Rectangle,
+        _: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut f = Frame::new(renderer, limites.size());
+        let cy = limites.height * 0.5;
+        let x0 = Self::MARGEM;
+        let util = (limites.width - Self::MARGEM * 2.0).max(1.0);
+        let altura_trilha = 7.0;
+        let ty = cy - altura_trilha * 0.5;
+
+        // Trilha de fundo
+        f.fill(
+            &Path::rounded_rectangle(
+                Point::new(x0, ty),
+                Size::new(util, altura_trilha),
+                3.5.into(),
+            ),
+            tema::CHAO,
+        );
+
+        // Marca sutil de 100% (escala vai até 150%)
+        let x100 = x0 + util * (1.0 / Self::MAX);
+        f.stroke(
+            &Path::line(Point::new(x100, cy - 7.5), Point::new(x100, cy + 7.5)),
+            Stroke::default()
+                .with_color(tema::alfa(tema::APAGADO, 0.45))
+                .with_width(1.2),
+        );
+
+        let exibido = if self.mudo {
+            0.0
+        } else {
+            self.valor.clamp(0.0, Self::MAX)
+        };
+        let frac = (exibido / Self::MAX).clamp(0.0, 1.0);
+        let w_cheio = util * frac;
+        let knob_x = x0 + w_cheio;
+        let cor_knob = if self.mudo {
+            tema::ERRO
+        } else {
+            Self::cor_em(frac)
+        };
+
+        // Preenchimento em gradiente aurora + pulso leve de VU
+        if w_cheio > 2.0 {
+            let grad: Gradient = canvas::gradient::Linear::new(
+                Point::new(x0, cy),
+                Point::new(x0 + util, cy),
+            )
+            .add_stop(0.0, tema::CORES[3])
+            .add_stop(0.45, tema::CORES[2])
+            .add_stop(0.76, tema::CORES[1])
+            .add_stop(1.0, tema::CORES[0])
+            .into();
+            f.fill(
+                &Path::rounded_rectangle(
+                    Point::new(x0, ty),
+                    Size::new(w_cheio, altura_trilha),
+                    3.5.into(),
+                ),
+                grad,
+            );
+
+            // Brilho sutil acompanhando a energia do áudio (VU)
+            let energia = (0.18 + self.vu * 0.55).clamp(0.0, 0.8);
+            f.stroke(
+                &Path::line(Point::new(x0 + 3.0, cy), Point::new(knob_x, cy)),
+                Stroke::default()
+                    .with_color(tema::alfa(cor_knob, energia * 0.45))
+                    .with_width(altura_trilha + 5.0 + self.vu * 4.0)
+                    .with_line_cap(canvas::LineCap::Round),
+            );
+
+            // Partículas luminosas correndo suavemente ao longo da barra preenchida
+            if !self.reduzir {
+                let qtd = (4 + (frac * 8.0) as usize).min(12);
+                for k in 0..qtd {
+                    let fk = k as f32;
+                    let u = ((fk / qtd as f32) + estado.fase * (0.14 + (k % 3) as f32 * 0.04))
+                        .fract();
+                    let px = x0 + 4.0 + u * (w_cheio - 6.0).max(1.0);
+                    let amp = 4.5 + self.vu * 5.0;
+                    let py = cy + (u * TAU * 1.5 + estado.fase * 1.6 + fk * 1.9).sin() * amp;
+                    let c_part = Self::cor_em(u * frac);
+                    let brilho = (0.45 + 0.55 * (u * std::f32::consts::PI).sin())
+                        * (0.55 + self.vu * 0.45);
+                    let rp = 3.2 + (k % 2) as f32 * 1.2 + self.vu * 1.5;
+                    let pt = Point::new(px, py);
+                    desenhar_halo(&mut f, pt, rp, c_part, brilho * 0.85);
+                }
+            }
+        }
+
+        // Faíscas soltas ao arrastar / usar scroll
+        for s in &estado.faiscas {
+            let pt = Point::new(s.x, s.y);
+            let rp = (4.6 * s.vida).max(1.5);
+            desenhar_halo(&mut f, pt, rp, s.cor, 0.9 * s.vida);
+        }
+
+        // Knob luminoso
+        let centro_knob = Point::new(knob_x, cy);
+        let r_halo = if estado.arrastando {
+            16.0
+        } else if estado.hover {
+            13.5
+        } else {
+            10.5 + self.vu * 3.0
+        };
+        desenhar_halo(&mut f, centro_knob, r_halo, cor_knob, 0.65);
+        let r_knob = if estado.arrastando { 7.4 } else { 6.4 };
+        f.fill(&Path::circle(centro_knob, r_knob), cor_knob);
+        f.fill(
+            &Path::circle(centro_knob, r_knob * 0.48),
+            tema::alfa(tema::GEADA, 0.95),
+        );
+
+        vec![f.into_geometry()]
+    }
+
+    fn mouse_interaction(
+        &self,
+        estado: &EstadoDimmer,
+        limites: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        if estado.arrastando {
+            mouse::Interaction::Grabbing
+        } else if cursor.is_over(limites) {
+            mouse::Interaction::Pointer
+        } else {
+            mouse::Interaction::default()
         }
     }
 }

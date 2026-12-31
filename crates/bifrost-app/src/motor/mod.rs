@@ -136,6 +136,7 @@ pub struct PedidoTransmissao {
     /// Vazio = todos os programas, menos o Discord (e sempre menos o próprio Bifrost).
     pub programas: Vec<String>,
     pub silenciado: bool,
+    pub volume: f32,
 }
 
 #[derive(Debug)]
@@ -146,6 +147,7 @@ pub enum Comando {
     PararTransmissao(Fonte),
     Programas(Vec<String>),
     Silenciar(bool),
+    VolumeTransmissao(f32),
     Conteudo(Conteudo),
     Qualidade(Qualidade),
     Assistir {
@@ -155,11 +157,13 @@ pub enum Comando {
     PararDeAssistir(PeerId),
     Volume(PeerId, f32),
     Mudo(PeerId, bool),
-    /// Aponta um ponto (`x`, `y` em `0.0..=1.0`) na tela de `emissor`.
+    /// Aponta um ponto ou traço efêmero (`x`, `y` em `0.0..=1.0`) na tela de `emissor`.
     PingTela {
         emissor: PeerId,
         x: f32,
         y: f32,
+        traco: bool,
+        inicio: bool,
     },
     /// Envia uma reação (`0..=4`) na sala (opcionalmente para `alvo`).
     Reacao {
@@ -205,13 +209,15 @@ pub enum Evento {
         emissor: PeerId,
         ev: EventoTile,
     },
-    /// Alguém apontou um ponto (`x`, `y` em `0..=1`) na transmissão de `emissor`.
+    /// Alguém apontou um ponto ou desenhou traço efêmero na transmissão de `emissor`.
     PingTela {
         emissor: PeerId,
         de: PeerId,
         nome: String,
         x: f32,
         y: f32,
+        traco: bool,
+        inicio: bool,
     },
     /// Reação recebida na sala.
     Reacao {
