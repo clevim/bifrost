@@ -422,6 +422,11 @@ impl Estado {
         self.salas.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Configuração opcional de Discord HTTP Interactions (`/live`).
+    pub fn discord(&self) -> Option<&crate::config::ConfigDiscord> {
+        self.cfg.discord.as_ref()
+    }
+
     /// O roteador HTTP completo.
     pub fn rotas(self: &Arc<Self>) -> Router {
         let api = Router::new()
@@ -429,6 +434,9 @@ impl Estado {
             .route("/api/salas/{sala}/convites", post(api_convite))
             .route("/api/salas/{sala}", delete(api_apagar_sala))
             .layer(DefaultBodyLimit::max(4096));
+        let discord = Router::new()
+            .route("/api/discord/interacoes", post(crate::discord::interacao))
+            .layer(DefaultBodyLimit::max(64 * 1024));
         Router::new()
             .route("/saude", get(saude))
             .route("/ws", get(ws))
@@ -436,6 +444,7 @@ impl Estado {
             // bypass para espectadores); é por aqui que o emissor chega com o JWT.
             .route("/emissor/ws", get(ws))
             .merge(api)
+            .merge(discord)
             .merge(crate::web::rotas())
             .with_state(self.clone())
     }

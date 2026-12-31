@@ -13,6 +13,7 @@
 pub mod access;
 pub mod config;
 pub mod convite;
+pub mod discord;
 pub mod limite;
 pub mod repasse;
 pub mod rotas;

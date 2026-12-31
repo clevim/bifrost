@@ -277,19 +277,29 @@
     const salaCaminho = m ? m[1] : null;
     const doHash = new URLSearchParams(location.hash.slice(1)).get("c");
     const daBusca = new URLSearchParams(location.search).get("c");
+    const emHash = new URLSearchParams(location.hash.slice(1)).get("e");
+    const emBusca = new URLSearchParams(location.search).get("e");
     const nomeLink = new URLSearchParams(location.hash.slice(1)).get("n");
     const soWeb = new URLSearchParams(location.search).has("web");
     let convite = conviteValido(doHash) ? doHash : conviteValido(daBusca) ? daBusca : null;
+    let emissor = conviteValido(emHash) ? emHash : conviteValido(emBusca) ? emBusca : null;
     const sala = salaCaminho || (convite ? salaDoConvite(convite) : null);
     if (convite && sala) {
       // Tira o convite da barra de endereço (e do histórico); guarda só nesta aba.
-      try { sessionStorage.setItem("bifrost.convite." + sala, convite); } catch (_) {}
+      try {
+        sessionStorage.setItem("bifrost.convite." + sala, convite);
+        if (emissor) sessionStorage.setItem("bifrost.emissor." + sala, emissor);
+      } catch (_) {}
       history.replaceState(null, "", "/sala/" + sala);
     } else if (sala) {
-      try { convite = sessionStorage.getItem("bifrost.convite." + sala); } catch (_) {}
+      try {
+        convite = sessionStorage.getItem("bifrost.convite." + sala);
+        emissor = sessionStorage.getItem("bifrost.emissor." + sala);
+      } catch (_) {}
       if (!conviteValido(convite)) convite = null;
+      if (!conviteValido(emissor)) emissor = null;
     }
-    return { sala, convite, nomeLink, soWeb };
+    return { sala, convite, emissor, nomeLink, soWeb };
   }
 
   // ---------- WebSocket ----------
@@ -947,13 +957,13 @@
   }
 
   function iniciar() {
-    const { sala, convite, nomeLink, soWeb } = lerDoEndereco();
+    const { sala, convite, emissor, nomeLink, soWeb } = lerDoEndereco();
     est.sala = sala;
     est.convite = convite;
     if (convite && sala) {
       $("bloco-convite").hidden = true;
       $("entrada-sala").textContent = "Você foi convidado. Digite o seu nome para assistir.";
-      const linkCompleto = `${location.origin}/sala/${sala}#c=${convite}`;
+      const linkCompleto = `${location.origin}/sala/${sala}#c=${convite}${emissor ? `&e=${emissor}` : ""}`;
       const linkApp = `bifrost://entrar?url=${encodeURIComponent(linkCompleto)}`;
       const blocoApp = $("abrir-app-bloco");
       const btnApp = $("botao-abrir-app");

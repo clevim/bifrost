@@ -54,6 +54,17 @@ impl Default for Limites {
     }
 }
 
+/// Integração opcional com Discord HTTP Interactions (`/live`).
+#[derive(Debug, Clone)]
+pub struct ConfigDiscord {
+    /// Public Key Ed25519 da aplicação no Discord Developer Portal (32 bytes).
+    pub public_key: [u8; 32],
+    /// Base pública usada nos links dos botões (ex.: `https://frost.clevs.dev.br`).
+    pub url_base: String,
+    /// Se não vazio, só esses Discord User IDs podem criar salas pelo `/live`.
+    pub permitidos: Vec<String>,
+}
+
 /// Configuração da sinalização.
 #[derive(Debug, Clone)]
 pub struct ConfigSinal {
@@ -69,6 +80,8 @@ pub struct ConfigSinal {
     pub emissores_convidados: bool,
     /// Arquivo opcional para salvar as salas ativas entre reinícios (`BIFROST_ESTADO`).
     pub arquivo_estado: Option<PathBuf>,
+    /// Integração opcional de comandos `/live` no Discord.
+    pub discord: Option<ConfigDiscord>,
     pub limites: Limites,
 }
 
@@ -80,6 +93,7 @@ impl Default for ConfigSinal {
             validade_convite: Duration::from_secs(12 * 3600),
             emissores_convidados: false,
             arquivo_estado: None,
+            discord: None,
             limites: Limites::default(),
         }
     }
@@ -153,6 +167,34 @@ fn lista(v: Option<String>) -> Vec<String> {
     .unwrap_or_default()
 }
 
+pub(crate) fn decodificar_hex<const N: usize>(s: &str) -> Option<[u8; N]> {
+    let b = s.as_bytes();
+    if b.len() != N * 2 {
+        return None;
+    }
+    let val = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = [0u8; N];
+    let (pares, resto) = b.as_chunks::<2>();
+    if !resto.is_empty() {
+        return None;
+    }
+    for (i, &[hi, lo]) in pares.iter().enumerate() {
+        out[i] = (val(hi)? << 4) | val(lo)?;
+    }
+    Some(out)
+}
+
+fn decodificar_hex_32(s: &str) -> Option<[u8; 32]> {
+    decodificar_hex::<32>(s)
+}
+
 impl Config {
     /// Lê a configuração. `ler` é `std::env::var` na prática (injetável nos testes).
     pub fn do_ambiente(dev: bool, ler: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
@@ -204,9 +246,30 @@ impl Config {
         if stun.iter().any(|s| s.starts_with("turn")) {
             return Err("BIFROST_STUN não aceita TURN".into());
         }
+        let origens = lista(ler("BIFROST_ORIGENS"));
+        let discord = match ler("BIFROST_DISCORD_PUBLIC_KEY")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+        {
+            Some(hex) => {
+                let public_key = decodificar_hex_32(&hex)
+                    .ok_or_else(|| "BIFROST_DISCORD_PUBLIC_KEY precisa ter 64 caracteres hex".to_string())?;
+                let url_base = ler("BIFROST_DISCORD_BASE_URL")
+                    .map(|v| v.trim().trim_end_matches('/').to_string())
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| origens.first().map(|o| o.trim_end_matches('/').to_string()))
+                    .unwrap_or_else(|| "https://frost.clevs.dev.br".into());
+                Some(ConfigDiscord {
+                    public_key,
+                    url_base,
+                    permitidos: lista(ler("BIFROST_DISCORD_PERMITIDOS")),
+                })
+            }
+            None => None,
+        };
         let sinal = ConfigSinal {
             stun: stun.clone(),
-            origens: lista(ler("BIFROST_ORIGENS")),
+            origens,
             validade_convite: Duration::from_secs(ler_num(
                 &ler,
                 "BIFROST_VALIDADE_CONVITE_S",
@@ -218,6 +281,7 @@ impl Config {
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from),
+            discord,
             limites,
         };
 

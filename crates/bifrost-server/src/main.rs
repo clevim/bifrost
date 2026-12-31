@@ -12,10 +12,11 @@ use bifrost_server::rotas::PlanejadorArvore;
 use bifrost_server::sinal::Estado;
 use tracing_subscriber::EnvFilter;
 
-const AJUDA: &str = "bifrost-server [--dev]
+const AJUDA: &str = "bifrost-server [--dev | --registrar-discord]
 
-  --dev   modo de desenvolvimento: só escuta em 127.0.0.1, NÃO valida o login do
-          Cloudflare Access e gera uma chave de convite aleatória se BIFROST_CHAVE faltar.
+  --dev                modo de desenvolvimento: só escuta em 127.0.0.1, NÃO valida o login do
+                       Cloudflare Access e gera uma chave de convite aleatória se BIFROST_CHAVE faltar.
+  --registrar-discord  registra o comando /live no Discord (usa BIFROST_DISCORD_APP_ID e BIFROST_DISCORD_BOT_TOKEN).
 
 Variáveis de ambiente: veja crates/bifrost-server/README.md.";
 
@@ -29,9 +30,11 @@ async fn main() -> ExitCode {
         .init();
 
     let mut dev = false;
+    let mut registrar_discord = false;
     for a in std::env::args().skip(1) {
         match a.as_str() {
             "--dev" => dev = true,
+            "--registrar-discord" => registrar_discord = true,
             "-h" | "--help" | "--ajuda" => {
                 println!("{AJUDA}");
                 return ExitCode::SUCCESS;
@@ -41,6 +44,26 @@ async fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         }
+    }
+
+    if registrar_discord {
+        let app_id = std::env::var("BIFROST_DISCORD_APP_ID").unwrap_or_default();
+        let token = std::env::var("BIFROST_DISCORD_BOT_TOKEN").unwrap_or_default();
+        if app_id.trim().is_empty() || token.trim().is_empty() {
+            tracing::error!("defina BIFROST_DISCORD_APP_ID e BIFROST_DISCORD_BOT_TOKEN");
+            return ExitCode::from(2);
+        }
+        return match bifrost_server::discord::registrar_comandos(app_id.trim(), token.trim()).await
+        {
+            Ok(()) => {
+                tracing::info!("comando /live registrado no Discord com sucesso");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                tracing::error!("{e}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     let cfg = match Config::do_ambiente(dev, |k| std::env::var(k).ok()) {

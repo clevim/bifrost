@@ -10,6 +10,7 @@
 mod atualizar;
 mod config;
 mod convite;
+mod discord_rpc;
 mod enfeites;
 mod grafo;
 mod icones;
@@ -136,6 +137,12 @@ pub struct App {
     pub atualizacao: Option<atualizar::Atualizacao>,
     /// Download/instalação da atualização em andamento.
     pub atualizando: bool,
+    /// Integração local com Discord Rich Presence (`discord-ipc`).
+    pub discord: discord_rpc::ClienteDiscord,
+    /// Última presença enviada ao Discord (para só enviar quando mudar).
+    pub ultima_presenca: Option<discord_rpc::Presenca>,
+    /// Timestamp Unix da entrada na sala atual (para o cronômetro no Discord).
+    pub sala_inicio_unix: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -185,6 +192,8 @@ pub enum Message {
     PingTela(motor::PeerId, f32, f32),
     /// Enviar reação (0..=4) na sala ou para uma transmissão.
     EnviarReacao(Option<motor::PeerId>, u8),
+    /// Atalho de teclado (`1`..`5`) para reação rápida no alvo em destaque.
+    TeclaReacao(u8),
     /// Ver ou esconder o seu tile (sua tela / sua câmera).
     VerPropria(Fonte, bool),
     AlternarPropria(Fonte),
@@ -275,6 +284,7 @@ impl App {
             exit_on_close_request: false,
             ..Default::default()
         });
+        let (discord, rx_discord) = discord_rpc::ClienteDiscord::iniciar();
         let app = App {
             cfg,
             tela: Tela::Entrada(entrada),
@@ -291,6 +301,9 @@ impl App {
             mexeu: agora,
             atualizacao: None,
             atualizando: false,
+            discord,
+            ultima_presenca: None,
+            sala_inicio_unix: discord_rpc::agora_unix(),
         };
         let sistema = Task::perform(
             async {
@@ -301,6 +314,7 @@ impl App {
             Message::MenosMovimento,
         );
         let links = Task::run(rx_links.into_stream(), Message::LinkExterno);
+        let links_discord = Task::run(rx_discord.into_stream(), Message::LinkExterno);
         let checar_update =
             Task::perform(atualizar::verificar(), Message::AtualizacaoDisponivel);
         (
@@ -309,6 +323,7 @@ impl App {
                 abrir.map(Message::JanelaAberta),
                 sistema,
                 links,
+                links_discord,
                 checar_update,
             ]),
         )
@@ -389,24 +404,18 @@ impl App {
         ];
         if let Tela::Sala(s) = &self.tela {
             if s.editando_nome.is_none() && s.telas.is_none() && s.con == Conexao::NaSala {
-                let alvo = match s.destaque {
-                    Some(AlvoTile::Remoto(e)) => Some(e),
-                    Some(AlvoTile::Propria(Fonte::Tela)) => s.eu.tela.meu_emissor,
-                    Some(AlvoTile::Propria(Fonte::Camera)) => s.eu.camera.meu_emissor,
-                    None => s.tiles.first().map(|t| t.emissor).or(s.eu.tela.meu_emissor),
-                };
-                subs.push(keyboard::listen().filter_map(move |e| match e {
+                subs.push(keyboard::listen().filter_map(|e| match e {
                     keyboard::Event::KeyPressed {
                         key: keyboard::Key::Character(c),
                         modifiers,
                         ..
                     } if !modifiers.control() && !modifiers.alt() && !modifiers.logo() => {
                         match c.as_str() {
-                            "1" => Some(Message::EnviarReacao(alvo, 0)),
-                            "2" => Some(Message::EnviarReacao(alvo, 1)),
-                            "3" => Some(Message::EnviarReacao(alvo, 2)),
-                            "4" => Some(Message::EnviarReacao(alvo, 3)),
-                            "5" => Some(Message::EnviarReacao(alvo, 4)),
+                            "1" => Some(Message::TeclaReacao(0)),
+                            "2" => Some(Message::TeclaReacao(1)),
+                            "3" => Some(Message::TeclaReacao(2)),
+                            "4" => Some(Message::TeclaReacao(3)),
+                            "5" => Some(Message::TeclaReacao(4)),
                             _ => None,
                         }
                     }
@@ -460,7 +469,46 @@ impl App {
             }
         }
         self.sincronizar_segundo_plano();
+        self.sincronizar_discord();
         t
+    }
+
+    fn sincronizar_discord(&mut self) {
+        let nova = match &self.tela {
+            Tela::Entrada(_) => None,
+            Tela::Sala(s) if s.con != Conexao::NaSala => None,
+            Tela::Sala(s) => {
+                let detalhes = match (s.eu.tela.no_ar(), s.eu.camera.no_ar()) {
+                    (true, true) => "No ar · Tela e Câmera".to_string(),
+                    (true, false) => "No ar · Tela".to_string(),
+                    (false, true) => "No ar · Câmera".to_string(),
+                    (false, false) if !s.tiles.is_empty() => "Assistindo no Bifröst".to_string(),
+                    (false, false) => "Na sala do Bifröst".to_string(),
+                };
+                let n = s.gente().len().max(1) as u32;
+                let estado = if n == 1 {
+                    "1 na sala".to_string()
+                } else {
+                    format!("{n} na sala")
+                };
+                // Discord limita `secrets.join` a 128 bytes: o convite puro (~103 chars)
+                // cabe com folga e `convite::entender` já entra usando o servidor configurado.
+                let join_secret = Some(s.destino.convite_espectador.clone());
+                Some(discord_rpc::Presenca {
+                    sala_id: s.destino.sala.clone(),
+                    detalhes,
+                    estado,
+                    pessoas: n,
+                    max_pessoas: 16,
+                    inicio_unix: self.sala_inicio_unix,
+                    join_secret,
+                })
+            }
+        };
+        if nova != self.ultima_presenca {
+            self.discord.atualizar(nova.clone());
+            self.ultima_presenca = nova;
+        }
     }
 
     /// Pausa a prévia local na pipeline e os eventos de VU quando nada na tela os mostra
@@ -863,7 +911,7 @@ impl App {
                 let ultima = UltimaSala {
                     sala: c.sala.clone(),
                     convite_espectador: c.convite.clone(),
-                    convite_emissor: None,
+                    convite_emissor: c.convite_emissor,
                     expira: c.expira,
                 };
                 self.entrar_em(ultima, c.base)
@@ -938,6 +986,7 @@ impl App {
         sala.eu.som = motor::descrever_som(&self.cfg.transmissao.programas);
         self.tela = Tela::Sala(Box::new(sala));
         self.aberto = self.agora;
+        self.sala_inicio_unix = discord_rpc::agora_unix();
         let programas = Task::perform(motor::listar_programas(), Message::Programas);
         Task::batch([tarefa, programas])
     }
@@ -1289,6 +1338,16 @@ impl App {
                 s.motor.enviar(Comando::Reacao { alvo, tipo });
                 Task::none()
             }
+            Message::TeclaReacao(tipo) => {
+                let alvo = match s.destaque {
+                    Some(AlvoTile::Remoto(e)) => Some(e),
+                    Some(AlvoTile::Propria(Fonte::Tela)) => s.eu.tela.meu_emissor,
+                    Some(AlvoTile::Propria(Fonte::Camera)) => s.eu.camera.meu_emissor,
+                    None => s.tiles.first().map(|t| t.emissor).or(s.eu.tela.meu_emissor),
+                };
+                s.motor.enviar(Comando::Reacao { alvo, tipo });
+                Task::none()
+            }
             Message::PararCompartilhar(fonte) => {
                 if s.eu.canal(fonte).ativo() {
                     s.eu.canal_mut(fonte).estado = EstadoEu::Parando;
@@ -1632,11 +1691,15 @@ impl App {
                 })
             }
             Message::ConvidarEmissor => {
-                let Some(convite) = s.destino.convite_emissor.as_deref() else {
+                let Some(convite_em) = s.destino.convite_emissor.as_deref() else {
                     return Task::none();
                 };
-                match motor::link_espectador(&s.destino.servidor, &s.destino.sala, convite) {
-                    Ok(link) => iced::clipboard::write::<Message>(link)
+                match motor::link_espectador(
+                    &s.destino.servidor,
+                    &s.destino.sala,
+                    &s.destino.convite_espectador,
+                ) {
+                    Ok(link) => iced::clipboard::write::<Message>(format!("{link}&e={convite_em}"))
                         .chain(Task::done(Message::LinkEmissorCopiado)),
                     Err(e) => {
                         self.aviso = Some((e, agora));

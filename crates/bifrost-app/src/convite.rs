@@ -20,6 +20,9 @@ pub struct Convite {
     pub base: Option<String>,
     pub sala: String,
     pub convite: String,
+    /// Convite de emissor opcional que acompanha o link (`#c=<espectador>&e=<emissor>`),
+    /// permitindo entrar direto com permissão para transmitir juntos.
+    pub convite_emissor: Option<String>,
     pub papel: PapelConvite,
     pub expira: Option<u64>,
 }
@@ -73,6 +76,13 @@ pub fn entender(texto: &str) -> Result<Convite, ErroConvite> {
         let caminho = &resto[fim_host..];
         let convite = parametro(caminho, "c").ok_or(ErroConvite::Invalido)?;
         let mut c = ler_convite(&convite)?;
+        if let Some(em) = parametro(caminho, "e") {
+            if let Ok(ce) = ler_convite(&em) {
+                if ce.papel == PapelConvite::Emissor && ce.sala == c.sala {
+                    c.convite_emissor = Some(ce.convite);
+                }
+            }
+        }
         let sala_link = caminho
             .split(['?', '#'])
             .next()
@@ -103,6 +113,13 @@ fn entender_deep_link(resto: &str) -> Result<Convite, ErroConvite> {
     }
     let convite = parametro(resto, "c").ok_or(ErroConvite::Invalido)?;
     let mut c = ler_convite(&decodificar_url(&convite))?;
+    if let Some(em) = parametro(resto, "e") {
+        if let Ok(ce) = ler_convite(&decodificar_url(&em)) {
+            if ce.papel == PapelConvite::Emissor && ce.sala == c.sala {
+                c.convite_emissor = Some(ce.convite);
+            }
+        }
+    }
     let caminho = resto.split(['?', '#']).next().unwrap_or("");
     let sala_link = caminho
         .strip_prefix("sala/")
@@ -195,6 +212,7 @@ fn ler_convite(c: &str) -> Result<Convite, ErroConvite> {
         base: None,
         sala: d.s,
         convite: c.to_string(),
+        convite_emissor: None,
         papel: d.p,
         expira: d.e,
     })
@@ -307,6 +325,15 @@ mod testes {
         assert_eq!(c2.sala, "abc");
         assert_eq!(c2.convite, cv);
         assert_eq!(c2.base, None);
+
+        let em = convite("abc", "emissor");
+        let juntos = format!(
+            "bifrost://entrar?url=https%3A%2F%2Ffrost.clevs.dev.br%2Fsala%2Fabc%23c%3D{cv}%26e%3D{em}"
+        );
+        let c3 = entender(&juntos).unwrap();
+        assert_eq!(c3.papel, PapelConvite::Espectador);
+        assert_eq!(c3.convite, cv);
+        assert_eq!(c3.convite_emissor.as_deref(), Some(em.as_str()));
 
         assert_eq!(
             entender("bifrost://entrar?url=bifrost://entrar?url=x"),
