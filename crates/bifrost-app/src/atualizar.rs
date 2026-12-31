@@ -163,7 +163,7 @@ async fn aplicar_appimage(destino: &std::path::Path, url: &str) -> Result<(), St
     let ok = std::fs::File::open(&novo)
         .and_then(|mut f| f.read_exact(&mut cab))
         .is_ok()
-        && cab == [0x7f, b'E', b'L', b'F'];
+        && cab == *b"\x7fELF";
     if !ok {
         let _ = std::fs::remove_file(&novo);
         return Err("o arquivo baixado não é uma AppImage válida.".into());
@@ -201,7 +201,7 @@ async fn aplicar_windows_instalador(versao: &str, url: &str) -> Result<(), Strin
     let ok = std::fs::File::open(&tmp)
         .and_then(|mut f| f.read_exact(&mut cab))
         .is_ok()
-        && cab == [b'M', b'Z'];
+        && cab == *b"MZ";
     if !ok {
         let _ = std::fs::remove_file(&tmp);
         return Err("o arquivo baixado não é um instalador válido.".into());
@@ -239,7 +239,7 @@ async fn aplicar_windows_portable(
     let ok = std::fs::File::open(&zip)
         .and_then(|mut f| f.read_exact(&mut cab))
         .is_ok()
-        && cab == [b'P', b'K', 0x03, 0x04];
+        && cab == *b"PK\x03\x04";
     if !ok {
         let _ = std::fs::remove_file(&zip);
         return Err("o arquivo baixado não é um .zip válido.".into());
