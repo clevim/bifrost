@@ -81,10 +81,11 @@ const MARGEM_NS: i64 = 5_000_000;
 /// Quanto o atraso de reprodução desce por pacote quando a rede melhora.
 const DESCIDA_NS: i64 = 50_000;
 /// Ordem de preferência dos decodificadores H.264.
-pub const DECODIFICADORES: [&str; 5] = [
+pub const DECODIFICADORES: [&str; 6] = [
     "nvh264dec",
     "vah264dec",
     "vaapih264dec",
+    "d3d11h264dec",
     "avdec_h264",
     "openh264dec",
 ];
@@ -262,7 +263,7 @@ pub fn saida_de_som() -> String {
         let pedida = std::env::var("BIFROST_SAIDA_SOM").ok();
         let candidatas: Vec<String> = pedida
             .into_iter()
-            .chain(["pipewiresink", "pulsesink", "autoaudiosink"].map(String::from))
+            .chain(["pipewiresink", "pulsesink", "wasapi2sink", "autoaudiosink"].map(String::from))
             .collect();
         for c in candidatas {
             let Ok(el) = gst::ElementFactory::make(&c).build() else {
@@ -887,6 +888,8 @@ impl Laco {
                         std::io::ErrorKind::WouldBlock
                             | std::io::ErrorKind::TimedOut
                             | std::io::ErrorKind::ConnectionRefused
+                            // O mesmo aviso, com o nome que o Windows dá.
+                            | std::io::ErrorKind::ConnectionReset
                     ) => {}
                 Err(e) => return Err(e.into()),
             }

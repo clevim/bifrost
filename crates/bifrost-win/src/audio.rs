@@ -197,7 +197,7 @@ pub fn pid_por_nome(nome: &str) -> Option<u32> {
 }
 
 /// (pid, pid do pai, executável) de todos os processos.
-fn listar_processos() -> Vec<(u32, u32, String)> {
+pub fn listar_processos() -> Vec<(u32, u32, String)> {
     let mut saida = Vec::new();
     // SEGURANÇA: snapshot próprio, fechado no fim; PROCESSENTRY32W com dwSize preenchido.
     unsafe {

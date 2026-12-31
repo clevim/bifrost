@@ -1,16 +1,17 @@
-//! Motor no Linux: `bifrost_sinal::Espectador` para a sala e para assistir, e
-//! portal → `bifrost_media::Pipeline` → `Transmissor` → `bifrost_sinal::Emissor` para
+//! O motor de verdade, igual no Linux e no Windows: `bifrost_sinal::Espectador` para a sala
+//! e para assistir, e `captura` (portal ou Windows) → `bifrost_media::Pipeline` → `Transmissor` → `bifrost_sinal::Emissor` para
 //! transmitir, com o som dos programas pelo `bifrost_audio`.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bifrost_audio::{BlocoAudio, CapturaAudio, Faixa, Filtro, Selecao};
-use bifrost_core::proto::{Papel as PapelProto, Rota};
+use bifrost_core::proto::Papel as PapelProto;
 use bifrost_media::pipeline::RamoLocal;
 use bifrost_media::receptor::EventoReceptor;
+use bifrost_media::transmissor::REPASSE;
 use bifrost_media::{
     ConfigPipeline, ConfigTransmissor, EventoTransmissor, FonteAudio, FonteVideo, Pipeline,
     Transmissor,
@@ -22,7 +23,7 @@ use bifrost_sinal::{
 use tokio::sync::mpsc;
 
 use super::{
-    Comando, Destino, Evento, EventoTile, EventoTransmissao, Fonte, Medidas, Papel,
+    captura, Comando, Destino, Evento, EventoTile, EventoTransmissao, Fonte, Medidas, Papel,
     PedidoTransmissao, PeerId, ProgramaSom, Propria, Recursos, SalaNova,
 };
 use crate::config::{Conteudo, Qualidade};
@@ -93,14 +94,14 @@ pub fn link_espectador(servidor: &str, sala: &str, convite: &str) -> Result<Stri
     super::montar_link(servidor, sala, convite)
 }
 
-/// Programas com som aberto agora (roda o `pw-dump`: chame fora da interface).
+/// Programas com som aberto agora (demora, no Linux roda o `pw-dump`: chame fora da interface).
 pub async fn listar_programas() -> Result<Vec<ProgramaSom>, String> {
     let r = tokio::task::spawn_blocking(bifrost_audio::listar_programas)
         .await
         .map_err(|e| e.to_string())?;
     let meu = std::process::id();
     let mut lista: Vec<ProgramaSom> = r
-        .map_err(|e| format!("O PipeWire não respondeu ({e})."))?
+        .map_err(|e| format!("O sistema não listou os programas ({e})."))?
         .into_iter()
         .filter(|p| p.pid != Some(meu))
         .map(|p| ProgramaSom {
@@ -455,25 +456,23 @@ fn ligar_tile(
     let p = parar.clone();
     let _ = std::thread::Builder::new()
         .name(format!("bifrost-tile-{emissor}"))
-        .spawn(move || {
-            loop {
-                match quadros.recv_timeout(Duration::from_millis(250)) {
-                    Ok(mut q) => {
-                        while let Ok(n) = quadros.try_recv() {
-                            q = n;
-                        }
-                        painel.publicar(QuadroTela {
-                            largura: q.largura,
-                            altura: q.altura,
-                            rgba: q.rgba,
-                        });
+        .spawn(move || loop {
+            match quadros.recv_timeout(Duration::from_millis(250)) {
+                Ok(mut q) => {
+                    while let Ok(n) = quadros.try_recv() {
+                        q = n;
                     }
-                    Err(flume::RecvTimeoutError::Timeout) => {}
-                    Err(flume::RecvTimeoutError::Disconnected) => break,
+                    painel.publicar(QuadroTela {
+                        largura: q.largura,
+                        altura: q.altura,
+                        rgba: q.rgba,
+                    });
                 }
-                if p.load(Ordering::Relaxed) {
-                    break;
-                }
+                Err(flume::RecvTimeoutError::Timeout) => {}
+                Err(flume::RecvTimeoutError::Disconnected) => break,
+            }
+            if p.load(Ordering::Relaxed) {
+                break;
             }
         });
 
@@ -536,7 +535,7 @@ fn selecao(programas: &[String]) -> Selecao {
 
 /// Fonte de teste (`BIFROST_FONTE_TESTE=1`): imagem e som sintéticos, sem portal nem
 /// PipeWire. Serve para testar o app numa máquina sem compositor (CI, Xvfb).
-fn fonte_de_teste() -> bool {
+pub fn fonte_de_teste() -> bool {
     std::env::var("BIFROST_FONTE_TESTE").is_ok_and(|v| !v.is_empty() && v != "0")
 }
 
@@ -679,19 +678,6 @@ async fn cancelado(mut rx: tokio::sync::watch::Receiver<bool>) {
     }
 }
 
-/// O que pedir ao portal de tela: monitor ou janela, cursor no quadro e **sem guardar
-/// a escolha**. Com um restore token (`PersistMode` 2), o portal do KDE/GNOME libera a
-/// mesma tela de novo sem mostrar a janela de escolha, e a pessoa não tem como escolher
-/// outra coisa ao clicar em "Compartilhar" (o Discord pergunta toda vez). O token "tela"
-/// que a versão 0.2.0 guardava é apagado: ele dá acesso à tela sem perguntar.
-fn opcoes_tela() -> bifrost_capture::OpcoesTela {
-    bifrost_capture::apagar_token("tela");
-    bifrost_capture::OpcoesTela {
-        nome_token: None,
-        ..Default::default()
-    }
-}
-
 async fn subir_pipeline(
     cfg: ConfigPipeline,
 ) -> Result<(Pipeline, flume::Receiver<bifrost_media::QuadroCodificado>), String> {
@@ -741,6 +727,7 @@ fn copiar_video(v: &FonteVideo) -> Option<FonteVideo> {
             fps: *fps,
             padrao: padrao.clone(),
         },
+        #[cfg(unix)]
         FonteVideo::PipeWire { fd, no } => FonteVideo::PipeWire {
             fd: fd.try_clone().ok()?,
             no: *no,
@@ -748,7 +735,21 @@ fn copiar_video(v: &FonteVideo) -> Option<FonteVideo> {
         FonteVideo::V4l2 { dispositivo } => FonteVideo::V4l2 {
             dispositivo: dispositivo.clone(),
         },
+        FonteVideo::Monitor(id) => FonteVideo::Monitor(*id),
+        FonteVideo::Janela(id) => FonteVideo::Janela(*id),
+        FonteVideo::CameraWindows => FonteVideo::CameraWindows,
     })
+}
+
+/// Esta fonte tem um segundo jeito de capturar (`dmabuf: false`)? No PipeWire é a memória
+/// comum; no monitor do Windows é o Windows Graphics Capture no lugar do DXGI.
+fn tem_reserva(v: &FonteVideo) -> bool {
+    match v {
+        #[cfg(unix)]
+        FonteVideo::PipeWire { .. } => true,
+        FonteVideo::Monitor(_) => true,
+        _ => false,
+    }
 }
 
 /// Cópia da fonte de som (os blocos vêm de um canal que aceita mais de um leitor).
@@ -762,42 +763,6 @@ fn copiar_audio(a: &Option<FonteAudio>) -> Option<FonteAudio> {
     }
 }
 
-/// O erro do portal de tela em palavras para a pessoa.
-fn explicar_portal_tela(e: bifrost_capture::Erro) -> String {
-    use bifrost_capture::Erro as E;
-    match e {
-        E::Cancelado => "Você cancelou a escolha da tela.".into(),
-        E::SemResposta("escolher a tela") => {
-            "Ninguém escolheu a tela a tempo; a janela de escolha foi fechada. Tente de novo."
-                .into()
-        }
-        E::SemResposta(passo) => format!(
-            "O portal de tela do sistema não respondeu ({passo}). Confira se o \
-             xdg-desktop-portal (e o xdg-desktop-portal-kde ou o do seu ambiente) está \
-             rodando e tente de novo."
-        ),
-        outro => format!("O portal de tela falhou: {outro}"),
-    }
-}
-
-/// O erro da câmera em palavras para a pessoa.
-fn explicar_camera(e: bifrost_capture::Erro) -> String {
-    use bifrost_capture::Erro as E;
-    match e {
-        E::SemCamera => "Nenhuma câmera encontrada.".into(),
-        E::Cancelado => "A câmera não foi liberada. Libere o acesso à câmera nas \
-                         configurações de privacidade do sistema e tente de novo."
-            .into(),
-        E::SemResposta(passo) => {
-            format!("O sistema não respondeu ao abrir a câmera ({passo}).")
-        }
-        outro => format!("Não deu para abrir a câmera: {outro}"),
-    }
-}
-
-const TEXTO_ESCOLHER_TELA: &str = "Escolha a tela na janela do sistema…";
-const TEXTO_JANELA_DEMORANDO: &str = "A janela de escolha não apareceu? Procure por ela na barra de tarefas: ela pode ter aberto atrás desta.";
-const TEXTO_CAMERA: &str = "Abrindo a câmera…";
 /// Largura do quadro do tile próprio (sai do ramo local da pipeline, sem codificar).
 /// Tela fica grande no palco principal (1280 px = 720p nítido); câmera fica na tira (640 px).
 const LARGURA_PROPRIA_TELA: u32 = 1280;
@@ -808,62 +773,11 @@ struct Transmissao {
     transmissor: Option<Arc<Transmissor>>,
     pipeline: Option<Pipeline>,
     captura: Option<CapturaAudio>,
-    sessao_tela: Option<bifrost_capture::SessaoTela>,
-    _sessao_camera: Option<bifrost_capture::SessaoCamera>,
+    /// O acesso à tela ou à câmera (no Linux, a sessão do portal).
+    sessao: Option<captura::Sessao>,
     mudo: Arc<AtomicBool>,
     parar_teste: Arc<AtomicBool>,
     resolucao: Option<(u32, u32)>,
-}
-
-/// A câmera aberta: o vídeo para a pipeline e a sessão (mantém o acesso).
-struct CameraAberta {
-    video: FonteVideo,
-    sessao: Option<bifrost_capture::SessaoCamera>,
-}
-
-async fn abrir_camera(
-    cancelar: tokio::sync::watch::Receiver<bool>,
-) -> Result<CameraAberta, String> {
-    let r = tokio::select! {
-        r = bifrost_capture::pedir_camera() => r,
-        _ = cancelado(cancelar) => return Err("cancelado".into()),
-    };
-    match r {
-        Ok(s) => {
-            let (f, nome) = s.cameras.first().ok_or("Nenhuma câmera encontrada.")?;
-            log::info!(
-                "câmera: usando \"{nome}\" (nó {}, {:?}; {} câmera(s))",
-                f.no,
-                s.origem,
-                s.cameras.len()
-            );
-            let fd = f.duplicar_fd().map_err(|e| e.to_string())?;
-            Ok(CameraAberta {
-                video: FonteVideo::PipeWire { fd, no: f.no },
-                sessao: Some(s),
-            })
-        }
-        // Sem nó de câmera no PipeWire (ex.: sem o monitor V4L2 do WirePlumber): o
-        // dispositivo V4L2 direto. Não é contornar uma recusa: recusa é `Cancelado`.
-        Err(bifrost_capture::Erro::SemCamera) => {
-            let Some(dev) = bifrost_capture::cameras_v4l2().into_iter().next() else {
-                log::info!("câmera: nenhuma no PipeWire nem em /dev/video*");
-                return Err(explicar_camera(bifrost_capture::Erro::SemCamera));
-            };
-            log::info!(
-                "câmera: nenhuma no PipeWire; usando V4L2 \"{}\" ({})",
-                dev.nome,
-                dev.caminho.display()
-            );
-            Ok(CameraAberta {
-                video: FonteVideo::V4l2 {
-                    dispositivo: dev.caminho.display().to_string(),
-                },
-                sessao: None,
-            })
-        }
-        Err(e) => Err(explicar_camera(e)),
-    }
 }
 
 async fn iniciar_transmissao(
@@ -878,8 +792,7 @@ async fn iniciar_transmissao(
     let teste = fonte_de_teste();
     let mudo = Arc::new(AtomicBool::new(p.silenciado));
     let parar_teste = Arc::new(AtomicBool::new(false));
-    let mut sessao_tela = None;
-    let mut sessao_camera = None;
+    let mut sessao = None;
     let resolucao;
 
     // 1. a imagem
@@ -892,43 +805,25 @@ async fn iniciar_transmissao(
             padrao: "ball".into(),
         }
     } else {
-        match p.fonte {
+        let aberta = match p.fonte {
             Fonte::Tela => {
-                enviar(EventoTransmissao::Escolhendo(TEXTO_ESCOLHER_TELA));
-                let tx_passo = tx.clone();
-                let s = bifrost_capture::pedir_tela_com(
-                    opcoes_tela(),
-                    bifrost_capture::Prazos::default(),
-                    cancelado(cancelar),
-                    move |passo| {
-                        if passo == bifrost_capture::Passo::Demorando {
-                            let _ = tx_passo.send(Evento::Transmissao(
-                                Fonte::Tela,
-                                EventoTransmissao::Escolhendo(TEXTO_JANELA_DEMORANDO),
-                            ));
-                        }
-                    },
-                )
-                .await
-                .map_err(explicar_portal_tela)?;
-                let f = s
-                    .fontes
-                    .first()
-                    .ok_or("O portal não devolveu nenhuma tela.")?;
-                resolucao = f.tamanho.map(|(w, h)| (w.max(0) as u32, h.max(0) as u32));
-                let fd = f.duplicar_fd().map_err(|e| e.to_string())?;
-                let no = f.no;
-                sessao_tela = Some(s);
-                FonteVideo::PipeWire { fd, no }
+                let tx = tx.clone();
+                captura::abrir_tela(p.alvo.clone(), cancelado(cancelar), move |texto| {
+                    let _ = tx.send(Evento::Transmissao(
+                        Fonte::Tela,
+                        EventoTransmissao::Escolhendo(texto),
+                    ));
+                })
+                .await?
             }
             Fonte::Camera => {
-                enviar(EventoTransmissao::Escolhendo(TEXTO_CAMERA));
-                let c = abrir_camera(cancelar).await?;
-                resolucao = None;
-                sessao_camera = c.sessao;
-                c.video
+                enviar(EventoTransmissao::Escolhendo("Abrindo a câmera…"));
+                captura::abrir_camera(cancelado(cancelar)).await?
             }
-        }
+        };
+        resolucao = aberta.resolucao;
+        sessao = aberta.sessao;
+        aberta.video
     };
     log::info!("transmissão: imagem pronta; abrindo o som");
     enviar(EventoTransmissao::Iniciando);
@@ -995,8 +890,8 @@ async fn iniciar_transmissao(
             })
         }),
     };
-    let eh_pipewire = matches!(video, FonteVideo::PipeWire { .. });
-    let reserva_dmabuf = if eh_pipewire {
+    let com_reserva = tem_reserva(&video);
+    let reserva_dmabuf = if com_reserva {
         copiar_video(&video).map(|v| (v, copiar_audio(&audio)))
     } else {
         None
@@ -1015,11 +910,11 @@ async fn iniciar_transmissao(
     log::info!("transmissão: subindo a codificação ({fps} fps, {kbps} kbit/s)");
     let (mut pipeline, mut quadros) = match subir_pipeline(cfg).await {
         Ok(ok) => ok,
-        Err(e) if eh_pipewire => {
-            // Reserva se a negociação DMA-BUF falhar no driver/compositor: tenta de novo
-            // em memória comum (`dmabuf: false`) com o mesmo fd do portal.
+        Err(e) if com_reserva => {
+            // Reserva se a captura na GPU falhar no driver/compositor (ver `tem_reserva`);
+            // no Linux, com o mesmo fd do portal.
             if let Some((v, a)) = reserva_dmabuf {
-                log::warn!("transmissão: falhou com PipeWire ({e}); tentando em memória comum");
+                log::warn!("transmissão: falhou a captura na GPU ({e}); tentando do outro jeito");
                 subir_pipeline(ConfigPipeline {
                     video: Some(v),
                     audio: a,
@@ -1104,8 +999,7 @@ async fn iniciar_transmissao(
         transmissor: Some(transmissor),
         pipeline: Some(pipeline),
         captura,
-        sessao_tela,
-        _sessao_camera: sessao_camera,
+        sessao,
         mudo,
         parar_teste,
         resolucao,
@@ -1147,7 +1041,8 @@ impl Transmissao {
                                 None => "sem conexão".into(),
                             });
                         }
-                        EventoEmissor::Rota(Rota::Repasse) => repasse = true,
+                        EventoEmissor::Transmissor(EventoTransmissor::Conectado(REPASSE)) => repasse = true,
+                        EventoEmissor::Transmissor(EventoTransmissor::Desconectado(REPASSE)) => repasse = false,
                         EventoEmissor::Transmissor(EventoTransmissor::Conectado(p)) => {
                             if !quem.contains(&p) {
                                 quem.push(p);
@@ -1212,8 +1107,8 @@ impl Transmissao {
             drop(captura);
         })
         .await;
-        if let Some(s) = self.sessao_tela.take() {
-            let _ = s.fechar().await;
+        if let Some(s) = self.sessao.take() {
+            captura::fechar(s).await;
         }
     }
 }
@@ -1286,11 +1181,9 @@ mod testes {
     async fn cancelado_so_termina_quando_cancelam() {
         let (tx, rx) = tokio::sync::watch::channel(false);
         let mut f = std::pin::pin!(cancelado(rx));
-        assert!(
-            tokio::time::timeout(Duration::from_millis(20), &mut f)
-                .await
-                .is_err()
-        );
+        assert!(tokio::time::timeout(Duration::from_millis(20), &mut f)
+            .await
+            .is_err());
         tx.send(true).unwrap();
         tokio::time::timeout(Duration::from_secs(1), &mut f)
             .await
@@ -1303,16 +1196,6 @@ mod testes {
                 .await
                 .is_err()
         );
-    }
-
-    #[test]
-    fn mensagens_do_portal() {
-        use bifrost_capture::Erro as E;
-        assert!(explicar_portal_tela(E::Cancelado).contains("cancelou"));
-        assert!(explicar_portal_tela(E::SemResposta("escolher a tela")).contains("a tempo"));
-        assert!(explicar_portal_tela(E::SemResposta("criar a sessão")).contains("não respondeu"));
-        assert!(explicar_camera(E::Cancelado).contains("não foi liberada"));
-        assert_eq!(explicar_camera(E::SemCamera), "Nenhuma câmera encontrada.");
     }
 
     /// De ponta a ponta com um bifrost-server de verdade (`bifrost-server --dev`) e a fonte
@@ -1356,6 +1239,7 @@ mod testes {
         for _vez in 1..=3 {
             motor.enviar(Comando::Transmitir(PedidoTransmissao {
                 fonte: Fonte::Tela,
+                alvo: None,
                 conteudo: Conteudo::Jogo,
                 qualidade: Qualidade::Fixa {
                     fps: 30,

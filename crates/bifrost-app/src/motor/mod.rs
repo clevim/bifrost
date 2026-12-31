@@ -1,4 +1,4 @@
-//! O motor: tudo que conversa com a rede, a GPU de vídeo e o PipeWire, fora da thread da
+//! O motor: tudo que conversa com a rede, a GPU de vídeo e o som do sistema, fora da thread da
 //! interface.
 //!
 //! A interface manda [`Comando`]s (canal sem bloqueio) e recebe [`Evento`]s por um
@@ -15,17 +15,16 @@ use std::time::Instant;
 use crate::config::{Conteudo, Qualidade};
 use crate::video::Painel;
 
-#[cfg(target_os = "linux")]
-mod linux;
-#[cfg(target_os = "linux")]
-use linux as plataforma;
+mod nucleo;
 
-#[cfg(not(target_os = "linux"))]
-mod outros;
-#[cfg(not(target_os = "linux"))]
-use outros as plataforma;
+#[cfg_attr(windows, path = "captura_windows.rs")]
+#[cfg_attr(not(windows), path = "captura_linux.rs")]
+mod captura;
 
-pub use plataforma::{criar_sala, gerar_convite_espectador, link_espectador, listar_programas};
+pub use captura::{listar_telas, miniatura};
+pub use nucleo::{
+    criar_sala, fonte_de_teste, gerar_convite_espectador, link_espectador, listar_programas,
+};
 
 /// Mesmo tipo do `bifrost_core::proto::PeerId`.
 pub type PeerId = u32;
@@ -40,7 +39,7 @@ pub struct Recursos {
     pub som_por_programa: Result<(), &'static str>,
 }
 
-pub const RECURSOS: Recursos = plataforma::RECURSOS;
+pub const RECURSOS: Recursos = nucleo::RECURSOS;
 
 /// Para onde conectar.
 #[derive(Clone)]
@@ -106,9 +105,32 @@ pub enum Fonte {
     Camera,
 }
 
+/// A tela escolhida na lista do app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlvoTela {
+    /// `HMONITOR` (Windows) ou nome da saída (KWin).
+    Monitor(captura::Id),
+    /// `HWND` (Windows) ou UUID (KWin).
+    Janela(captura::Id),
+}
+
+/// Um cartão da lista de telas.
+#[derive(Debug, Clone)]
+pub struct OpcaoTela {
+    pub alvo: AlvoTela,
+    pub rotulo: String,
+    pub detalhe: String,
+    /// Janela minimizada não entrega imagem: aparece desabilitada.
+    pub minimizada: bool,
+    /// Chega depois da lista.
+    pub miniatura: Option<iced::widget::image::Handle>,
+}
+
 #[derive(Debug, Clone)]
 pub struct PedidoTransmissao {
     pub fonte: Fonte,
+    /// `None`: o portal pergunta (Linux fora do KDE) ou o monitor principal (Windows).
+    pub alvo: Option<AlvoTela>,
     pub conteudo: Conteudo,
     pub qualidade: Qualidade,
     /// Vazio = todos os programas, menos o Discord (e sempre menos o próprio Bifrost).
@@ -261,8 +283,6 @@ impl Default for Propria {
     }
 }
 
-// Só o motor do Linux transmite por enquanto.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl Propria {
     fn slot(&self, fonte: Fonte) -> (&Mutex<Option<VistaPropria>>, &Arc<AtomicBool>, &AtomicBool) {
         match fonte {
@@ -353,7 +373,7 @@ impl Motor {
         let (cmd, rx_cmd) = tokio::sync::mpsc::unbounded_channel();
         let (tx, rx) = flume::unbounded();
         let propria = Arc::new(Propria::default());
-        plataforma::rodar(destino, rx_cmd, tx, propria.clone());
+        nucleo::rodar(destino, rx_cmd, tx, propria.clone());
         (Motor { cmd, propria }, rx)
     }
 

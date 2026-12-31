@@ -24,6 +24,12 @@
 //! **menor** estimativa entre os espectadores ligados (menos 10 % e menos o áudio).
 //! Quem tem banda sobrando recebe a mesma qualidade de quem tem menos: com um
 //! codificador só, é o que dá (camadas/simulcast ficam para depois).
+//!
+//! # Repasse
+//!
+//! [`Transmissor::publicar_async`] manda a mesma mídia ao repasse do servidor, como mais
+//! um par da lista ([`REPASSE`]). Ali os papéis se invertem: a oferta sai daqui e o
+//! repasse responde ([`Transmissor::resposta_do_repasse`]).
 
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -33,8 +39,8 @@ use std::time::{Duration, Instant};
 
 pub use bifrost_core::proto::PeerId;
 use str0m::bwe::{Bitrate, BweKind};
-use str0m::change::SdpOffer;
-use str0m::media::MediaKind;
+use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
+use str0m::media::{Direction, MediaKind};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 
@@ -42,6 +48,10 @@ use crate::envio::rtc_config;
 use crate::faixas::{Faixas, Relogio};
 use crate::stun;
 use crate::{agora_ns, ControleCodificador, Erro, QuadroCodificado};
+
+/// O repasse do servidor na lista de pares (o servidor numera as pessoas a partir de 1).
+/// Não conta como espectador.
+pub const REPASSE: PeerId = 0;
 
 /// Tamanho máximo de um SDP aceito.
 const SDP_MAX: usize = 32 * 1024;
@@ -137,6 +147,12 @@ enum Pedido {
         peer: PeerId,
         sdp: String,
         resposta: flume::Sender<Result<String, Erro>>,
+    },
+    Publicar {
+        resposta: flume::Sender<Result<String, Erro>>,
+    },
+    Resposta {
+        sdp: String,
     },
     Candidato {
         peer: PeerId,
@@ -262,6 +278,24 @@ impl Transmissor {
         Ok(rx)
     }
 
+    /// Começa a publicar no repasse e devolve a oferta para mandar a ele. Chamar de novo
+    /// refaz a conexão. Sem resposta (ou sem conectar) no prazo, sai como qualquer par:
+    /// `Desconectado(REPASSE)`.
+    pub async fn publicar_async(&self) -> Result<String, Erro> {
+        let (tx, rx) = flume::bounded(1);
+        self.pedidos
+            .send(Pedido::Publicar { resposta: tx })
+            .map_err(|_| Erro::Terminou)?;
+        rx.recv_async().await.map_err(|_| Erro::Terminou)?
+    }
+
+    /// Resposta do repasse à oferta de [`Self::publicar_async`].
+    pub fn resposta_do_repasse(&self, sdp: &str) {
+        if sdp.len() <= SDP_MAX {
+            let _ = self.pedidos.send(Pedido::Resposta { sdp: sdp.into() });
+        }
+    }
+
     /// Candidato ICE (trickle) vindo de `peer`. Aceita com ou sem o `a=` na frente;
     /// candidatos que o str0m não entende (ex.: mDNS `.local`) são ignorados.
     pub fn candidato_remoto(&self, peer: PeerId, candidato: &str) {
@@ -377,6 +411,8 @@ struct Espectador {
     peer: PeerId,
     rtc: Rtc,
     faixas: Faixas,
+    /// Só o repasse: a oferta que espera resposta.
+    pendente: Option<SdpPendingOffer>,
     conectado: bool,
     criado: Instant,
     estimativa: Option<Bitrate>,
@@ -406,7 +442,10 @@ impl Laco {
     /// Atualiza o que [`Transmissor::espectadores`] devolve.
     fn contar(&self) {
         self.conectados.store(
-            self.espectadores.iter().filter(|e| e.conectado).count(),
+            self.espectadores
+                .iter()
+                .filter(|e| e.conectado && e.peer != REPASSE)
+                .count(),
             Ordering::Relaxed,
         );
     }
@@ -501,8 +540,13 @@ impl Laco {
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                     ) => {}
                 // ICMP "porta inacessível" de um espectador que sumiu chega como erro
-                // no próximo recv (Linux); não é motivo para parar tudo.
-                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {}
+                // no próximo recv (`Refused` no Linux, `Reset` no Windows); não é motivo
+                // para parar tudo.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
+                    ) => {}
                 Err(e) => return Err(e.into()),
             }
 
@@ -529,6 +573,31 @@ impl Laco {
             } => {
                 let r = self.oferta(peer, &sdp);
                 let _ = resposta.send(r);
+            }
+            Pedido::Publicar { resposta } => {
+                let r = self.publicar();
+                let _ = resposta.send(r);
+            }
+            Pedido::Resposta { sdp } => {
+                let Some(e) = self.espectadores.iter_mut().find(|e| e.peer == REPASSE) else {
+                    return;
+                };
+                let Some(pendente) = e.pendente.take() else {
+                    log::debug!("repasse: resposta sem oferta pendente; ignorada");
+                    return;
+                };
+                let r = SdpAnswer::from_sdp_string(&sdp)
+                    .map_err(|e| e.to_string())
+                    .and_then(|a| {
+                        e.rtc
+                            .sdp_api()
+                            .accept_answer(pendente, a)
+                            .map_err(|e| e.to_string())
+                    });
+                if let Err(err) = r {
+                    log::warn!("repasse: resposta recusada: {err}");
+                    e.rtc.disconnect();
+                }
             }
             Pedido::Candidato { peer, candidato } => {
                 let Some(e) = self.espectadores.iter_mut().find(|e| e.peer == peer) else {
@@ -585,9 +654,35 @@ impl Laco {
             .map_err(|e| Erro::Rtc(format!("offer inválido: {e}")))?;
         // Oferta nova do mesmo espectador (a página refez a conexão): substitui.
         let ja_tinha = self.espectadores.iter().position(|e| e.peer == peer);
-        if ja_tinha.is_none() && self.espectadores.len() >= self.cfg.max_espectadores {
+        let pessoas = self.espectadores.iter().filter(|e| e.peer != REPASSE);
+        if ja_tinha.is_none() && pessoas.count() >= self.cfg.max_espectadores {
             return Err(Erro::Rtc("transmissor cheio".into()));
         }
+        let mut rtc = self.novo_rtc()?;
+        let answer = rtc.sdp_api().accept_offer(offer)?;
+        self.guardar(peer, rtc, Faixas::default(), None);
+        Ok(answer.to_sdp_string())
+    }
+
+    /// Oferta para o repasse: vídeo, som dos programas e microfone, só de ida.
+    fn publicar(&mut self) -> Result<String, Erro> {
+        let mut rtc = self.novo_rtc()?;
+        let mut faixas = Faixas::default();
+        let mut sdp = rtc.sdp_api();
+        for tipo in [MediaKind::Video, MediaKind::Audio, MediaKind::Audio] {
+            // O str0m não avisa `MediaAdded` do que é criado deste lado.
+            let mid = sdp.add_media(tipo, Direction::SendOnly, None, None, None);
+            faixas.midia_adicionada(tipo, mid);
+        }
+        let (oferta, pendente) = sdp
+            .apply()
+            .ok_or_else(|| Erro::Rtc("oferta ao repasse vazia".into()))?;
+        self.guardar(REPASSE, rtc, faixas, Some(pendente));
+        Ok(oferta.to_sdp_string())
+    }
+
+    /// `Rtc` com os candidatos locais e a estimativa de banda ligada.
+    fn novo_rtc(&self) -> Result<Rtc, Erro> {
         let cfg = rtc_config(self.cfg.bwe.then_some(self.cfg.bitrate_inicial_kbps))
             .set_stats_interval(Some(self.cfg.intervalo_estatisticas));
         let mut rtc = cfg.build(Instant::now());
@@ -598,17 +693,29 @@ impl Laco {
                 rtc.add_local_candidate(c);
             }
         }
-        let answer = rtc.sdp_api().accept_offer(offer)?;
         if self.cfg.bwe {
             rtc.bwe().set_bitrate(
                 Bitrate::kbps(self.cfg.bitrate_min_kbps as u64),
                 Bitrate::kbps(self.cfg.bitrate_max_kbps as u64),
             );
         }
+        Ok(rtc)
+    }
+
+    /// Põe o par na lista (no lugar do anterior, se `peer` já estava).
+    fn guardar(
+        &mut self,
+        peer: PeerId,
+        rtc: Rtc,
+        faixas: Faixas,
+        pendente: Option<SdpPendingOffer>,
+    ) {
+        let ja_tinha = self.espectadores.iter().position(|e| e.peer == peer);
         let novo = Espectador {
             peer,
             rtc,
-            faixas: Faixas::default(),
+            faixas,
+            pendente,
             conectado: false,
             criado: Instant::now(),
             estimativa: None,
@@ -624,11 +731,10 @@ impl Laco {
                 log::info!("espectador {peer}: oferta nova substitui a anterior");
             }
             None => {
-                log::info!("espectador {peer}: oferta aceita");
+                log::info!("espectador {peer}: na lista");
                 self.espectadores.push(novo);
             }
         }
-        Ok(answer.to_sdp_string())
     }
 
     fn ajustar_bitrate(&mut self) {

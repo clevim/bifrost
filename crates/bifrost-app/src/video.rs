@@ -49,7 +49,10 @@ struct Ritmo {
 impl Ritmo {
     fn chegou(&mut self, agora: Instant) {
         if let Some(u) = self.ultimo {
-            let d = agora.saturating_duration_since(u).as_secs_f32().clamp(1.0 / 240.0, 0.5);
+            let d = agora
+                .saturating_duration_since(u)
+                .as_secs_f32()
+                .clamp(1.0 / 240.0, 0.5);
             self.intervalo = if self.intervalo <= 0.0 {
                 d
             } else {
@@ -537,8 +540,8 @@ impl shader::Primitive for Primitivo {
         let x1 = (x + w).min(limites.x * s + bw).min(alvo.width as f32);
         let y1 = (y + h).min(limites.y * s + bh).min(alvo.height as f32);
         e.destino = [x0, y0, x1 - x0, y1 - y0];
-        e.visivel = w >= 1.0 && h >= 1.0 && x1 - x0 >= 1.0 && y1 - y0 >= 1.0
-            && self.opacidade > 0.001;
+        e.visivel =
+            w >= 1.0 && h >= 1.0 && x1 - x0 >= 1.0 && y1 - y0 >= 1.0 && self.opacidade > 0.001;
         let u = Uniforme {
             params: [
                 self.opacidade.clamp(0.0, 1.0),
@@ -598,11 +601,17 @@ mod testes {
         assert!((0.028..0.04).contains(&espera), "{espera}");
         // atrasado: olha a cada ~8 ms
         let agora = ultimo + Duration::from_millis(40);
-        let d = r.proxima_olhada(agora).saturating_duration_since(agora).as_secs_f32();
+        let d = r
+            .proxima_olhada(agora)
+            .saturating_duration_since(agora)
+            .as_secs_f32();
         assert!((0.005..0.012).contains(&d), "{d}");
         // parado (tela estática): olha devagar, 20 vezes por segundo
         let agora = ultimo + Duration::from_millis(500);
-        let d = r.proxima_olhada(agora).saturating_duration_since(agora).as_secs_f32();
+        let d = r
+            .proxima_olhada(agora)
+            .saturating_duration_since(agora)
+            .as_secs_f32();
         assert!((d - 0.05).abs() < 0.001, "{d}");
     }
 }

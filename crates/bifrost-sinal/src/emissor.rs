@@ -9,14 +9,14 @@
 //!
 //! Regras:
 //! - Só responde oferta de quem o servidor listou em `filhos` (espectadores com rota
-//!   direta). O resto (repasse, árvore) não sobrecarrega o upload de casa.
+//!   direta). O resto recebe pelo repasse, que custa um envio só.
 //! - `saiu` e quem some de `filhos` saem do transmissor.
 //! - `pedir_chave` vira quadro-chave no codificador.
 //! - A sala pode ter várias transmissões ao mesmo tempo: o servidor manda a cada
 //!   emissor os próprios `filhos`, e `no_ar`/`fora_do_ar`/`rota_de` dos outros
 //!   emissores são ignorados aqui.
-//! - `rota: repasse` (o servidor pede para publicar também no repasse) por enquanto
-//!   só vai para o log e vira [`EventoEmissor::Rota`].
+//! - `rota: repasse` = "publique também no repasse": a oferta sai daqui (`para: null`) e
+//!   a mídia vai para lá como mais um par ([`REPASSE`]). Se cair, refaz em 5 s.
 //! - A conexão cai → todos os espectadores saem do transmissor (vão refazer a oferta
 //!   quando o emissor voltar) e o emissor reconecta com espera crescente (1 s … 15 s).
 //!   Recusa definitiva (convite inválido, sala encerrada, login) para de vez.
@@ -26,6 +26,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bifrost_core::proto::{DoCliente, DoServidor, Papel, PeerId, Rota};
+use bifrost_media::transmissor::REPASSE;
 use bifrost_media::{EventoTransmissor, Transmissor};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -38,6 +39,8 @@ use crate::{Conexao, ErroSinal};
 const PING: Duration = Duration::from_secs(20);
 /// Espera máxima entre reconexões.
 const ESPERA_MAX: Duration = Duration::from_secs(15);
+/// Espera antes de publicar de novo no repasse depois de cair.
+const REFAZER_REPASSE: Duration = Duration::from_secs(5);
 /// Fila de eventos para o app (cheia = eventos novos se perdem, com aviso no log).
 const FILA_EVENTOS: usize = 1024;
 
@@ -83,7 +86,8 @@ pub enum EventoEmissor {
     },
     /// Espectadores que recebem direto deste emissor.
     Filhos(Vec<PeerId>),
-    /// Rota pedida pelo servidor (hoje só `Repasse`: "publique também no repasse").
+    /// Rota pedida pelo servidor (hoje só `Repasse`: "publique também no repasse"). Quando
+    /// a mídia chega lá, vem `Transmissor(Conectado(REPASSE))`.
     Rota(Rota),
     /// A conexão caiu; `reconecta_em` = `None` se não vai reconectar.
     Caiu {
@@ -255,6 +259,10 @@ async fn sessao(
     // Quem está na sala (espectadores) e quem recebe direto.
     let mut espectadores: HashMap<PeerId, String> = HashMap::new();
     let mut filhos: HashSet<PeerId> = HashSet::new();
+    // Quando publicar (de novo) no repasse; `None` = não pedido ou já publicado.
+    // ponytail: publica até o fim da sessão, mesmo que o último espectador do repasse
+    // saia; se o upload pesar, o servidor precisa de uma mensagem "pode parar".
+    let mut publicar_em: Option<tokio::time::Instant> = None;
     let mut ping = tokio::time::interval(PING);
     ping.tick().await;
 
@@ -285,7 +293,7 @@ async fn sessao(
                         filhos = novos.iter().copied().collect();
                         // Quem deixou de ser filho direto sai do transmissor.
                         let fora: Vec<PeerId> =
-                            peers.iter().filter(|p| !filhos.contains(p)).copied().collect();
+                            peers.iter().filter(|p| **p != REPASSE && !filhos.contains(p)).copied().collect();
                         for p in fora {
                             peers.remove(&p);
                             transmissor.remover(p);
@@ -293,10 +301,10 @@ async fn sessao(
                         avisar(tx, EventoEmissor::Filhos(novos));
                     }
                     DoServidor::Rota { rota, .. } => {
-                        log::info!(
-                            "emissor: servidor pediu rota {rota:?} (publicar no repasse ainda não \
-                             está implementado; só os filhos diretos recebem)"
-                        );
+                        log::info!("emissor: servidor pediu rota {rota:?}");
+                        if rota == Rota::Repasse && !peers.contains(&REPASSE) {
+                            publicar_em = Some(tokio::time::Instant::now());
+                        }
                         avisar(tx, EventoEmissor::Rota(rota));
                     }
                     DoServidor::Sdp { de: Some(p), sdp } => {
@@ -317,8 +325,9 @@ async fn sessao(
                             Err(e) => log::warn!("emissor: oferta de {p} recusada: {e}"),
                         }
                     }
-                    DoServidor::Sdp { de: None, .. } | DoServidor::Candidato { de: None, .. } => {
-                        log::debug!("emissor: mensagem do repasse ignorada (não publicamos nele)");
+                    DoServidor::Sdp { de: None, sdp } => transmissor.resposta_do_repasse(&sdp),
+                    DoServidor::Candidato { de: None, candidato } => {
+                        transmissor.candidato_remoto(REPASSE, &candidato);
                     }
                     DoServidor::Candidato { de: Some(p), candidato } => {
                         if peers.contains(&p) {
@@ -349,7 +358,10 @@ async fn sessao(
                     EventoTransmissor::CandidatoLocal { peer, candidato } => {
                         if peers.contains(&peer) {
                             if let Err(e) = ws
-                                .enviar(&DoCliente::Candidato { para: Some(peer), candidato })
+                                .enviar(&DoCliente::Candidato {
+                                    para: (peer != REPASSE).then_some(peer),
+                                    candidato,
+                                })
                                 .await
                             {
                                 break Fim::Caiu(e.to_string());
@@ -357,10 +369,26 @@ async fn sessao(
                         }
                     }
                     EventoTransmissor::Desconectado(p) => {
-                        peers.remove(&p);
+                        if peers.remove(&p) && p == REPASSE {
+                            publicar_em = Some(tokio::time::Instant::now() + REFAZER_REPASSE);
+                        }
                         avisar(tx, EventoEmissor::Transmissor(ev));
                     }
                     outro => avisar(tx, EventoEmissor::Transmissor(outro)),
+                }
+            }
+            _ = async { tokio::time::sleep_until(publicar_em.unwrap()).await },
+                if publicar_em.is_some() =>
+            {
+                publicar_em = None;
+                match transmissor.publicar_async().await {
+                    Ok(sdp) => {
+                        peers.insert(REPASSE);
+                        if let Err(e) = ws.enviar(&DoCliente::Sdp { para: None, sdp }).await {
+                            break Fim::Caiu(e.to_string());
+                        }
+                    }
+                    Err(e) => log::warn!("emissor: não consegui publicar no repasse: {e}"),
                 }
             }
             _ = ping.tick() => {

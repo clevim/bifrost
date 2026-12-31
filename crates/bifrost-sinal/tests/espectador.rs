@@ -157,6 +157,8 @@ fn hash(d: &[u8]) -> u64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn espectador_nativo_assiste_duas_transmissoes() {
     let _ = env_logger::builder().is_test(true).try_init();
+    // O som é decodificado e medido, mas não toca nas caixas de quem roda o teste.
+    std::env::set_var("BIFROST_SAIDA_SOM", "fakesink");
 
     // Servidor dev em 127.0.0.1, sem STUN.
     let estado = Estado::novo(

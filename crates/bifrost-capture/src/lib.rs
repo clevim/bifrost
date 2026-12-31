@@ -35,6 +35,8 @@
 //! diz o que mudou ([`Dano`]).
 
 #[cfg(target_os = "linux")]
+pub mod kwin;
+#[cfg(target_os = "linux")]
 mod portal;
 #[cfg(all(target_os = "linux", feature = "pipewire-nativo"))]
 mod receptor;
@@ -166,6 +168,8 @@ pub enum Erro {
     Cancelado,
     #[error("PipeWire: {0}")]
     PipeWire(String),
+    #[error("KWin: {0}")]
+    Kwin(String),
     #[error("nenhuma câmera disponível")]
     SemCamera,
     /// O portal (ou o PipeWire) não respondeu a tempo; diz em que passo.

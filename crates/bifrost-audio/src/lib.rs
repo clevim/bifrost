@@ -57,7 +57,15 @@
 //! O microfone é outra faixa ([`Faixa::Microfone`]), num stream separado que se conecta
 //! sozinho à entrada padrão (ou à escolhida), com o próprio fatiador de 10 ms.
 
+//! # Windows
+//!
+//! O WASAPI (Windows 10 2004+) grava a árvore de processos de um programa por vez; há uma
+//! gravação por programa escolhido e a soma é feita aqui (`windows.rs` e `mistura.rs`), com
+//! as mesmas regras de seleção.
+
 mod fatiador;
+#[cfg(any(windows, test))]
+mod mistura;
 mod selecao;
 
 // O parser do `pw-dump` também é compilado nos testes de qualquer plataforma.
@@ -65,6 +73,12 @@ mod selecao;
 mod grafo;
 #[cfg(all(target_os = "linux", not(feature = "pipewire-nativo")))]
 mod linux;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use self::windows as plataforma;
+#[cfg(target_os = "linux")]
+use linux as plataforma;
 #[cfg(all(target_os = "linux", feature = "pipewire-nativo"))]
 #[path = "nativo.rs"]
 mod linux;
@@ -129,23 +143,30 @@ pub struct Programa {
 pub enum Erro {
     #[error("PipeWire: {0}")]
     PipeWire(String),
+    #[error("áudio do Windows: {0}")]
+    Windows(String),
     #[error("áudio do sistema não suportado nesta plataforma por este crate")]
     NaoSuportado,
     #[error("a captura de áudio terminou")]
     Terminou,
 }
 
-/// Relógio monotônico em nanossegundos (`CLOCK_MONOTONIC`).
+/// Relógio monotônico em nanossegundos (`CLOCK_MONOTONIC`; no Windows, o
+/// QueryPerformanceCounter, que é o relógio dos carimbos do WASAPI).
 ///
-/// É o mesmo relógio do `GstSystemClock` (tipo monotônico), então os carimbos daqui e os
-/// do GStreamer ficam na mesma base.
+/// No Linux é o mesmo relógio do `GstSystemClock` (tipo monotônico), então os carimbos
+/// daqui e os do GStreamer ficam na mesma base.
 pub fn agora_ns() -> u64 {
     #[cfg(unix)]
     {
         let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
         t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        bifrost_win::agora_ns()
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         use std::sync::OnceLock;
         use std::time::Instant;
@@ -157,20 +178,20 @@ pub fn agora_ns() -> u64 {
 /// Uma captura de áudio em andamento. Ao soltar (`drop`), para e limpa os links.
 pub struct CapturaAudio {
     rx: flume::Receiver<BlocoAudio>,
-    #[cfg(target_os = "linux")]
-    interno: linux::Controle,
+    #[cfg(any(target_os = "linux", windows))]
+    interno: plataforma::Controle,
 }
 
 impl CapturaAudio {
     /// Captura o som dos programas conforme a seleção (faixa [`Faixa::Sistema`]).
     pub fn programas(selecao: Selecao) -> Result<Self, Erro> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             let (tx, rx) = flume::bounded(200);
-            let interno = linux::iniciar(linux::Modo::Programas(selecao), tx)?;
+            let interno = plataforma::iniciar(plataforma::Modo::Programas(selecao), tx)?;
             Ok(Self { rx, interno })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = selecao;
             Err(Erro::NaoSuportado)
@@ -180,13 +201,13 @@ impl CapturaAudio {
     /// Captura o microfone (faixa [`Faixa::Microfone`]). `alvo` é o `node.name` da
     /// entrada; `None` = entrada padrão.
     pub fn microfone(alvo: Option<String>) -> Result<Self, Erro> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             let (tx, rx) = flume::bounded(200);
-            let interno = linux::iniciar(linux::Modo::Microfone(alvo), tx)?;
+            let interno = plataforma::iniciar(plataforma::Modo::Microfone(alvo), tx)?;
             Ok(Self { rx, interno })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = alvo;
             Err(Erro::NaoSuportado)
@@ -205,20 +226,20 @@ impl CapturaAudio {
 
     /// Troca a seleção de programas sem parar a captura (refaz os links).
     pub fn mudar_selecao(&self, selecao: Selecao) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         self.interno.mudar_selecao(selecao);
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         let _ = selecao;
     }
 }
 
 /// Lista os programas com saída de som aberta agora.
 pub fn listar_programas() -> Result<Vec<Programa>, Erro> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     {
-        linux::listar_programas()
+        plataforma::listar_programas()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         Err(Erro::NaoSuportado)
     }

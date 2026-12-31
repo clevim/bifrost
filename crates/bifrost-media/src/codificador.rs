@@ -6,7 +6,10 @@
 //! 2. `vaapih264enc` — VA-API antigo (gstreamer-vaapi);
 //! 3. NVENC: `nvcudah264enc`, `nvh264enc` ou `nvautogpuh264enc` (veja abaixo);
 //! 4. `qsvh264enc` — Intel Quick Sync (oneVPL);
-//! 5. `x264enc` (`tune=zerolatency`) — CPU, reserva.
+//! 5. `amfh264enc` — AMD no Windows;
+//! 6. `mfh264enc` — Media Foundation, o que o Windows tiver (GPU ou CPU);
+//! 7. `x264enc` (`tune=zerolatency`) — CPU, reserva;
+//! 8. `openh264enc` — CPU, a reserva do pacote do Windows (que não traz o x264).
 //!
 //! O nome do NVENC muda com a versão do GStreamer. Até a 1.24, `nvh264enc` é o
 //! codificador antigo, que só conhece os presets velhos do NVENC; a NVIDIA tirou esses
@@ -40,12 +43,17 @@ pub enum Codificador {
     /// NVENC novo escolhendo a GPU sozinho (`nvautogpuh264enc`, 1.24).
     NvAutoGpuH264,
     QsvH264,
+    /// AMD no Windows.
+    AmfH264,
+    /// Media Foundation (Windows).
+    MfH264,
     X264,
+    OpenH264,
 }
 
 impl Codificador {
     /// Todos, na ordem de preferência.
-    pub const ORDEM: [Codificador; 8] = [
+    pub const ORDEM: [Codificador; 11] = [
         Codificador::VaH264,
         Codificador::VaH264Lp,
         Codificador::VaapiH264,
@@ -53,7 +61,10 @@ impl Codificador {
         Codificador::NvH264,
         Codificador::NvAutoGpuH264,
         Codificador::QsvH264,
+        Codificador::AmfH264,
+        Codificador::MfH264,
         Codificador::X264,
+        Codificador::OpenH264,
     ];
 
     /// Nome da fábrica GStreamer.
@@ -66,7 +77,10 @@ impl Codificador {
             Codificador::NvH264 => "nvh264enc",
             Codificador::NvAutoGpuH264 => "nvautogpuh264enc",
             Codificador::QsvH264 => "qsvh264enc",
+            Codificador::AmfH264 => "amfh264enc",
+            Codificador::MfH264 => "mfh264enc",
             Codificador::X264 => "x264enc",
+            Codificador::OpenH264 => "openh264enc",
         }
     }
 
@@ -77,7 +91,7 @@ impl Codificador {
 
     /// É por hardware?
     pub fn hardware(self) -> bool {
-        self != Codificador::X264
+        !matches!(self, Codificador::X264 | Codificador::OpenH264)
     }
 
     /// A conversão deste codificador aceita `memory:DMABuf` direto da fonte?
@@ -106,7 +120,9 @@ impl Codificador {
                     .into()
             }
             Codificador::VaapiH264 if existe("vaapipostproc") => "vaapipostproc".into(),
-            Codificador::X264 => "videoconvert ! video/x-raw,format=I420,pixel-aspect-ratio=1/1".into(),
+            Codificador::X264 | Codificador::OpenH264 => {
+                "videoconvert ! video/x-raw,format=I420,pixel-aspect-ratio=1/1".into()
+            }
             _ => "videoconvert ! video/x-raw,format=NV12,pixel-aspect-ratio=1/1".into(),
         }
     }
@@ -156,6 +172,20 @@ impl Codificador {
                 ("low-latency", v(&["true"])),
                 ("target-usage", v(&["4", "7"])),
             ],
+            Codificador::AmfH264 => vec![
+                ("usage", v(&["low-latency", "ultra-low-latency"])),
+                ("rate-control", v(&["cbr"])),
+                ("bitrate", vec![k]),
+                ("gop-size", vec![g]),
+                ("b-frames", v(&["0"])),
+            ],
+            Codificador::MfH264 => vec![
+                ("low-latency", v(&["true"])),
+                ("rc-mode", v(&["cbr"])),
+                ("bitrate", vec![k]),
+                ("gop-size", vec![g]),
+                ("bframes", v(&["0"])),
+            ],
             Codificador::X264 => vec![
                 ("tune", v(&["zerolatency"])),
                 ("speed-preset", v(&["veryfast", "superfast"])),
@@ -165,6 +195,13 @@ impl Codificador {
                 ("bframes", v(&["0"])),
                 // Buffer do VBV curto (ms): taxa mais constante, menos picos na rede.
                 ("vbv-buf-capacity", v(&["500"])),
+            ],
+            Codificador::OpenH264 => vec![
+                ("usage-type", v(&["screen"])),
+                ("complexity", v(&["low"])),
+                ("rate-control", v(&["bitrate"])),
+                ("bitrate", vec![self.na_unidade(kbps)]),
+                ("gop-size", vec![g]),
             ],
         }
     }
@@ -187,9 +224,17 @@ impl Codificador {
         }
     }
 
-    /// Muda o bitrate (kbit/s) com a pipeline rodando. Todos os suportados usam kbit/s.
+    /// O valor da propriedade `bitrate`: kbit/s em todos, menos no OpenH264 (bit/s).
+    fn na_unidade(self, kbps: u32) -> String {
+        match self {
+            Codificador::OpenH264 => (u64::from(kbps) * 1000).to_string(),
+            _ => kbps.to_string(),
+        }
+    }
+
+    /// Muda o bitrate (kbit/s) com a pipeline rodando.
     pub fn definir_bitrate(self, el: &gst::Element, kbps: u32) -> bool {
-        definir(el, "bitrate", &kbps.to_string())
+        definir(el, "bitrate", &self.na_unidade(kbps))
     }
 
     /// Testa se o codificador inicializa de verdade nesta máquina.
@@ -284,4 +329,22 @@ pub fn escolher(pedido: Option<Codificador>) -> Option<Codificador> {
         );
         ok
     })
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    #[test]
+    fn openh264_mede_em_bits_por_segundo() {
+        if gst::init().is_err() || !existe("openh264enc") {
+            eprintln!("sem openh264enc aqui; pulando");
+            return;
+        }
+        let el = Codificador::OpenH264.criar(3000, 60).unwrap();
+        assert_eq!(el.property::<u32>("bitrate"), 3_000_000);
+        assert!(Codificador::OpenH264.definir_bitrate(&el, 8000));
+        assert_eq!(el.property::<u32>("bitrate"), 8_000_000);
+        assert!(Codificador::OpenH264.testar());
+    }
 }

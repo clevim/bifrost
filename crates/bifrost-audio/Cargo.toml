@@ -1,6 +1,6 @@
 [package]
 name = "bifrost-audio"
-description = "Áudio do sistema e por programa (PipeWire no Linux), em blocos de 10 ms para o Opus"
+description = "Áudio do sistema e por programa (PipeWire no Linux, WASAPI no Windows), em blocos de 10 ms para o Opus"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -24,6 +24,9 @@ gstreamer = "0.25"
 gstreamer-app = "0.25"
 serde_json = "1"
 pipewire = { version = "0.10", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+bifrost-win = { path = "../bifrost-win" }
 
 [dev-dependencies]
 env_logger = "0.11"

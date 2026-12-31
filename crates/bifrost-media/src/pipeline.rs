@@ -12,6 +12,9 @@
 //! Relógio: a pipeline usa o `GstSystemClock` monotônico; carimbo de saída = `base_time
 //! + PTS` = instante de captura em `CLOCK_MONOTONIC`, a mesma base dos blocos de áudio.
 //!
+//! No Windows o relógio do GStreamer e o `agora_ns` (QPC) podem partir de zeros diferentes;
+//! a diferença é medida uma vez, ao iniciar, e descontada nos carimbos.
+//!
 //! Captura sem timer: `pipewiresrc` e `v4l2src` soltam um buffer quando o PipeWire/driver
 //! entrega um quadro; nada aqui depende do estado da janela do app.
 
@@ -47,7 +50,27 @@ pub enum FonteVideo {
     PipeWire { fd: OwnedFd, no: u32 },
     /// Câmera V4L2 (`/dev/videoN`).
     V4l2 { dispositivo: String },
+    /// Monitor inteiro no Windows (`HMONITOR`), pelo `d3d11screencapturesrc`.
+    Monitor(isize),
+    /// Uma janela no Windows (`HWND`), pelo Windows Graphics Capture.
+    Janela(isize),
+    /// Câmera padrão no Windows (Media Foundation).
+    CameraWindows,
 }
+
+/// Captura de tela no Windows. `alvo` são as propriedades que escolhem monitor ou janela.
+/// A escala fica na GPU e só serve para o tamanho sair par (o H.264 4:2:0 exige): janelas
+/// costumam ter lado ímpar.
+fn captura_d3d11(alvo: &str, fps: u32) -> String {
+    format!(
+        "d3d11screencapturesrc name=fonte_video show-cursor=true {alvo} ! \
+         video/x-raw(memory:D3D11Memory),framerate={fps}/1 ! d3d11convert ! \
+         video/x-raw(memory:D3D11Memory),{TAMANHO_PAR} ! d3d11download"
+    )
+}
+
+/// Caps que só aceitam largura e altura pares.
+const TAMANHO_PAR: &str = "width=[2,8192,2],height=[2,8192,2],pixel-aspect-ratio=1/1";
 
 /// De onde vem o áudio.
 #[derive(Debug)]
@@ -404,6 +427,25 @@ impl Pipeline {
                 FonteVideo::V4l2 { dispositivo } => {
                     format!("v4l2src name=fonte_video device=\"{dispositivo}\" ! videoconvert")
                 }
+                // `dmabuf: false` aqui é a reserva: Windows Graphics Capture no lugar da
+                // Desktop Duplication, que falha em notebook com duas GPUs.
+                FonteVideo::Monitor(h) => captura_d3d11(
+                    &format!(
+                        "monitor-handle={} capture-api={}",
+                        *h as u64,
+                        if cfg.dmabuf { "dxgi" } else { "wgc" }
+                    ),
+                    cfg.fps_max,
+                ),
+                FonteVideo::Janela(h) => captura_d3d11(
+                    &format!("window-handle={} capture-api=wgc", *h as u64),
+                    cfg.fps_max,
+                ),
+                // ponytail: câmera que só entrega MJPEG fica de fora; se aparecer uma, por
+                // um `decodebin` no lugar do `videoconvert`.
+                FonteVideo::CameraWindows => "mfvideosrc name=fonte_video ! \
+                     video/x-raw,width=[1,1920],framerate=[10/1,120/1] ! videoconvert"
+                    .into(),
             };
             // Cada ramo do tee precisa da sua fila: sem ela, o primeiro ramo segura o fio
             // do tee e o outro nunca recebe nada (a pipeline nem sai de PAUSED).
@@ -460,7 +502,10 @@ impl Pipeline {
         let pipeline = gst::parse::launch(&desc)?
             .downcast::<gst::Pipeline>()
             .map_err(|_| Erro::Gst("a descrição não virou Pipeline".into()))?;
-        pipeline.use_clock(Some(&gst::SystemClock::obtain()));
+        let relogio = gst::SystemClock::obtain();
+        // ≈ 0 no Linux (os dois são o `CLOCK_MONOTONIC`).
+        let desvio_ns = relogio.time().nseconds() as i64 - crate::agora_ns() as i64;
+        pipeline.use_clock(Some(&relogio));
         // Daqui em diante qualquer `?` solta a `Montagem`, que leva a pipeline para NULL e
         // espera as threads antes de soltar os elementos (sem isso o GStreamer reclama
         // "Trying to dispose element ..., but it is in READY instead of the NULL state").
@@ -483,6 +528,8 @@ impl Pipeline {
             cod.configurar(&el, cfg.bitrate_kbps, cfg.gop);
             enc = Some((cod, el));
 
+            #[cfg(not(unix))]
+            let _ = v; // lá a fonte já vai configurada na descrição
             #[cfg(unix)]
             if let FonteVideo::PipeWire { fd, no } = v {
                 let src = pipeline
@@ -556,6 +603,7 @@ impl Pipeline {
                 &pipeline,
                 "saida_video",
                 TipoMidia::Video,
+                desvio_ns,
                 tx.clone(),
                 estat.clone(),
             )?;
@@ -574,6 +622,7 @@ impl Pipeline {
                 &pipeline,
                 &format!("saida_{nome}"),
                 tipo,
+                desvio_ns,
                 tx.clone(),
                 estat.clone(),
             )?;
@@ -590,7 +639,7 @@ impl Pipeline {
                 montagem.threads.push(
                     std::thread::Builder::new()
                         .name(format!("bifrost-appsrc-{nome}"))
-                        .spawn(move || alimentar_audio(&p, &src, &blocos, &parar_c))?,
+                        .spawn(move || alimentar_audio(&p, &src, desvio_ns, &blocos, &parar_c))?,
                 );
             }
         }
@@ -969,6 +1018,7 @@ fn ligar_appsink(
     pipeline: &gst::Pipeline,
     nome: &str,
     tipo: TipoMidia,
+    desvio_ns: i64,
     tx: flume::Sender<QuadroCodificado>,
     estat: Arc<Estatisticas>,
 ) -> Result<(), Erro> {
@@ -1002,7 +1052,7 @@ fn ligar_appsink(
                     .or(buf.pts())
                     .map(|t| t.nseconds())
                     .unwrap_or(0);
-                let pts_ns = base + rodando;
+                let pts_ns = (base + rodando).saturating_add_signed(-desvio_ns);
                 let chave = !buf.flags().contains(gst::BufferFlags::DELTA_UNIT);
                 match tipo {
                     TipoMidia::Video => {
@@ -1039,6 +1089,7 @@ fn ligar_appsink(
 fn alimentar_audio(
     p: &gst::Pipeline,
     src: &gst_app::AppSrc,
+    desvio_ns: i64,
     blocos: &flume::Receiver<BlocoAudio>,
     parar: &AtomicBool,
 ) {
@@ -1051,9 +1102,14 @@ fn alimentar_audio(
         let Some(base) = p.base_time().map(|t| t.nseconds()) else {
             continue;
         };
-        if bloco.ts_ns < base {
+        // Capturado antes de a pipeline começar: fora.
+        let Some(pts) = bloco
+            .ts_ns
+            .saturating_add_signed(desvio_ns)
+            .checked_sub(base)
+        else {
             continue;
-        }
+        };
         let mut bytes = Vec::with_capacity(bloco.amostras.len() * 4);
         for a in &bloco.amostras {
             bytes.extend_from_slice(&a.to_le_bytes());
@@ -1061,7 +1117,7 @@ fn alimentar_audio(
         let mut buf = gst::Buffer::from_mut_slice(bytes);
         {
             let b = buf.get_mut().expect("buffer recém-criado é único");
-            b.set_pts(gst::ClockTime::from_nseconds(bloco.ts_ns - base));
+            b.set_pts(gst::ClockTime::from_nseconds(pts));
             b.set_duration(gst::ClockTime::from_nseconds(
                 bifrost_audio::DURACAO_BLOCO_NS,
             ));
@@ -1103,6 +1159,34 @@ mod testes {
     use super::*;
 
     const MS: u64 = 1_000_000;
+
+    /// A janela do Windows pode ter lado ímpar; as caps da captura levam ao par vizinho.
+    #[test]
+    fn tamanho_impar_vira_par() {
+        crate::iniciar_gst().unwrap();
+        let p = gst::parse::launch(&format!(
+            "videotestsrc num-buffers=1 ! video/x-raw,width=1001,height=701 ! videoscale ! \
+             video/x-raw,{TAMANHO_PAR} ! fakesink name=fim"
+        ))
+        .unwrap();
+        p.set_state(gst::State::Paused).unwrap();
+        let _ = p.state(gst::ClockTime::from_seconds(5));
+        let fim = p
+            .downcast_ref::<gst::Bin>()
+            .unwrap()
+            .by_name("fim")
+            .unwrap();
+        let caps = fim.static_pad("sink").unwrap().current_caps();
+        let _ = p.set_state(gst::State::Null);
+        let caps = caps.expect("não negociou");
+        let s = caps.structure(0).unwrap();
+        let (l, a) = (
+            s.get::<i32>("width").unwrap(),
+            s.get::<i32>("height").unwrap(),
+        );
+        assert!(l % 2 == 0 && (l - 1001).abs() <= 1, "largura {l}");
+        assert!(a % 2 == 0 && (a - 701).abs() <= 1, "altura {a}");
+    }
 
     #[test]
     fn deduplicador() {

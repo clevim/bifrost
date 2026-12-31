@@ -43,6 +43,11 @@ const NOME_MAX: usize = 40;
 /// Intervalo mínimo entre dois `pedir_chave` do mesmo espectador.
 const PEDIR_CHAVE_MIN: Duration = Duration::from_millis(500);
 
+/// Espectador que faz esta quantidade de ofertas diretas ao mesmo emissor dentro da janela
+/// não está conseguindo o P2P (ex.: CGNAT simétrico): passa para o repasse.
+const OFERTAS_DIRETAS: u32 = 3;
+const JANELA_OFERTAS: Duration = Duration::from_secs(120);
+
 /// Um participante de uma sala.
 struct Membro {
     nome: String,
@@ -53,6 +58,8 @@ struct Membro {
     rota: Option<Rota>,
     /// Espectador: rota até cada emissor no ar (`RotaDe`).
     rotas: HashMap<PeerId, Rota>,
+    /// Espectador: ofertas diretas a cada emissor e quando a contagem começou.
+    ofertas: HashMap<PeerId, (u32, Instant)>,
     /// Emissor: últimos `filhos` mandados (só manda de novo quando muda).
     filhos_avisados: Option<Vec<PeerId>>,
     /// Emissor: já avisado para publicar no repasse.
@@ -538,6 +545,7 @@ impl Estado {
             fechar,
             rota: plano.map(|x| x.rota),
             rotas: rotas.iter().map(|(e, pl)| (*e, pl.rota)).collect(),
+            ofertas: HashMap::new(),
             filhos_avisados: None,
             avisou_repasse: false,
             upload_kbps: p.upload_kbps,
@@ -659,6 +667,46 @@ impl Estado {
             r.enviar(ComandoRepasse::Remover { peer: id });
         }
         tracing::info!(%sala, peer = id, "saiu");
+    }
+
+    /// Conta a oferta direta de `eu` a `emissor`. Na terceira seguida, passa o espectador
+    /// para o repasse (rota reserva), avisa os dois lados e devolve `true`.
+    fn trocar_para_repasse(&self, sala: &str, eu: PeerId, emissor: PeerId) -> bool {
+        if self.repasse.is_none() {
+            return false;
+        }
+        let mut salas = self.salas();
+        let Some(s) = salas.get_mut(sala) else {
+            return false;
+        };
+        let Some(m) = s.membros.get_mut(&eu) else {
+            return false;
+        };
+        // O repasse leva um emissor por espectador: com outro já lá, este segue direto.
+        if m.rotas.get(&emissor) != Some(&Rota::Direto)
+            || m.rotas.values().any(|r| *r == Rota::Repasse)
+        {
+            return false;
+        }
+        let agora = Instant::now();
+        let c = m.ofertas.entry(emissor).or_insert((0, agora));
+        if agora.duration_since(c.1) > JANELA_OFERTAS {
+            *c = (0, agora);
+        }
+        c.0 += 1;
+        if c.0 < OFERTAS_DIRETAS {
+            return false;
+        }
+        m.ofertas.remove(&emissor);
+        m.rotas.insert(emissor, Rota::Repasse);
+        m.enviar(DoServidor::RotaDe {
+            emissor,
+            rota: Rota::Repasse,
+            reserva: None,
+        });
+        tracing::info!(%sala, peer = eu, emissor, "o direto não conectou; passando ao repasse");
+        s.avisar_emissores();
+        true
     }
 
     /// Entrega `msg` a `para`, só se estiver na mesma sala.
@@ -1066,6 +1114,9 @@ impl Sessao {
             DoCliente::Ping => self.enviar(DoServidor::Pong),
             DoCliente::Sair => return Some((1000, "tchau")),
             DoCliente::Sdp { para: Some(p), sdp } => {
+                if self.estado.trocar_para_repasse(&sala, eu, p) {
+                    return None; // a oferta nova vem pelo repasse
+                }
                 self.estado
                     .encaminhar(&sala, eu, p, DoServidor::Sdp { de: Some(eu), sdp });
             }

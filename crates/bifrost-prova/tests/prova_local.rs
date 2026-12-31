@@ -252,7 +252,7 @@ fn prova1_teste_video_com_audio_real() {
     }
     // O "programa": 440 Hz num pipewiresink com nome único.
     let nome = format!("tocador-prova-{}", std::process::id());
-    let mut tocador = Command::new("gst-launch-1.0")
+    let tocador = Command::new("gst-launch-1.0")
         .args([
             "-q",
             "audiotestsrc",
@@ -270,6 +270,8 @@ fn prova1_teste_video_com_audio_real() {
         .stderr(Stdio::null())
         .spawn()
         .expect("gst-launch-1.0");
+    // Morre mesmo se um `assert!` abaixo falhar: senão fica tocando para sempre.
+    let tocador = Tocador(tocador);
     // Espera o programa aparecer para o PipeWire.
     let fim = Instant::now() + Duration::from_secs(5);
     while !bifrost_audio::listar_programas()
@@ -293,8 +295,7 @@ fn prova1_teste_video_com_audio_real() {
     .expect("prova inicia");
     let r = receber(prova.http.endereco, Duration::from_secs(4));
     drop(prova);
-    let _ = tocador.kill();
-    let _ = tocador.wait();
+    drop(tocador);
 
     assert!(r.conectado, "o cliente não conectou");
     assert!(!r.videos.is_empty(), "nenhum vídeo recebido");
@@ -326,4 +327,13 @@ fn prova1_teste_video_com_audio_real() {
 #[cfg(target_os = "linux")]
 fn com_som_suficiente(com_som: usize, total: usize) -> bool {
     total > 0 && com_som * 10 >= total * 8
+}
+
+struct Tocador(std::process::Child);
+
+impl Drop for Tocador {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }

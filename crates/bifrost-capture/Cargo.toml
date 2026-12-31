@@ -25,6 +25,9 @@ ashpd = { version = "0.14", default-features = false, features = ["tokio", "scre
 gstreamer = "0.25"
 # Prazos e cancelamento dos pedidos ao portal (o ashpd já usa o tokio).
 tokio = { version = "1", features = ["time", "macros", "rt"] }
+# Seletor próprio no KDE: lista e captura direto no KWin.
+wayland-client = "0.31"
+wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 pipewire = { version = "0.10", features = ["v0_3_65"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

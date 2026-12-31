@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use iced::window;
 
-use crate::motor::{Destino, Fonte, Medidas, Motor, Papel, PeerId, ProgramaSom};
+use crate::motor::{Destino, Fonte, Medidas, Motor, OpcaoTela, Papel, PeerId, ProgramaSom};
 use crate::video::Painel;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -174,6 +174,8 @@ pub struct Sala {
     pub ar_mudou: Option<Instant>,
     pub programas: Option<Result<Vec<ProgramaSom>, String>>,
     pub programas_abertos: bool,
+    /// Monitores e janelas para compartilhar: com lista, o seletor está aberto.
+    pub telas: Option<Vec<OpcaoTela>>,
     pub qualidades_abertas: bool,
     /// Painel flutuante de ajustes (som, qualidade, nome, trocar sala).
     pub ajustes_abertos: bool,
@@ -214,6 +216,7 @@ impl Sala {
             ar_mudou: None,
             programas: None,
             programas_abertos: false,
+            telas: None,
             qualidades_abertas: false,
             ajustes_abertos: false,
             ver_grafo: false,

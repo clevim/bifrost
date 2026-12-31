@@ -2869,11 +2869,9 @@ mod testes {
         }
         let depois: Vec<Point> = g.nos.iter().map(|n| p.nos[&n.id].pos).collect();
         assert_eq!(antes, depois);
-        assert!(
-            p.nos[&1]
-                .graos
-                .iter()
-                .all(|g| g.desvio == Vector::new(0.0, 0.0))
-        );
+        assert!(p.nos[&1]
+            .graos
+            .iter()
+            .all(|g| g.desvio == Vector::new(0.0, 0.0)));
     }
 }

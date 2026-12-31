@@ -1,0 +1,239 @@
+//! O que só faz sentido para um sistema: o GStreamer que vai junto no pacote do Windows e o
+//! ícone na barra de tarefas (Windows e Linux).
+
+use iced::window;
+use iced::Task;
+
+use crate::Message;
+
+/// Chame no começo do `main`, antes de qualquer thread: mexe no ambiente do processo.
+///
+/// No Windows, usa o GStreamer que está ao lado do `Bifrost.exe` (as DLLs o Windows já acha
+/// ali) e ignora o que outra instalação tenha deixado no ambiente. Sem ele (rodando pelo
+/// `cargo run`), vale o GStreamer instalado no sistema.
+pub fn preparar() {
+    #[cfg(windows)]
+    {
+        let Some(pasta) = std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(|p| p.to_path_buf()))
+        else {
+            return;
+        };
+        let plugins = pasta.join("lib").join("gstreamer-1.0");
+        if !plugins.join("gstcoreelements.dll").exists() {
+            return;
+        }
+        for v in [
+            "GST_PLUGIN_PATH",
+            "GST_PLUGIN_PATH_1_0",
+            "GST_PLUGIN_SYSTEM_PATH",
+            "GST_PLUGIN_SCANNER",
+            "GST_REGISTRY",
+        ] {
+            std::env::remove_var(v);
+        }
+        std::env::set_var("GST_PLUGIN_SYSTEM_PATH_1_0", &plugins);
+        std::env::set_var(
+            "GST_PLUGIN_SCANNER_1_0",
+            pasta.join("gst-plugin-scanner.exe"),
+        );
+        if let Some(l) = std::env::var_os("LOCALAPPDATA") {
+            let cache = std::path::Path::new(&l).join("Bifrost");
+            let _ = std::fs::create_dir_all(&cache);
+            std::env::set_var("GST_REGISTRY_1_0", cache.join("gstreamer-registro.bin"));
+        }
+    }
+}
+
+/// O winit só põe o ícone pequeno (o da barra de título). O da barra de tarefas e do
+/// Alt+Tab é o grande, tirado do próprio executável.
+pub fn icone_da_barra(id: window::Id) -> Task<Message> {
+    #[cfg(windows)]
+    {
+        use window::raw_window_handle::RawWindowHandle;
+        window::run(id, |w| {
+            if let Ok(RawWindowHandle::Win32(h)) = w.window_handle().map(|h| h.as_raw()) {
+                bifrost_win::icone_da_janela(h.hwnd.get());
+            }
+        })
+        .discard()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = id;
+        Task::none()
+    }
+}
+
+/// No Wayland (e no X11 com GNOME/KDE) o ícone da barra de tarefas vem do
+/// `bifrost.desktop`. Os pacotes .deb e do Arch o instalam; o AppImage e o binário solto
+/// não. Nesse caso grava um para o usuário, apontando para onde o programa está agora.
+pub fn instalar_atalho() {
+    #[cfg(target_os = "linux")]
+    if let Err(e) = linux::instalar_atalho() {
+        log::warn!("atalho: não deu para gravar o bifrost.desktop: {e}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::path::{Path, PathBuf};
+
+    const DESKTOP: &str = include_str!("../../../packaging/linux/bifrost.desktop");
+    const PNG: &[u8] = include_bytes!("../../../packaging/linux/bifrost.png");
+    const SVG: &[u8] = include_bytes!("../../../assets/logo.svg");
+    /// Onde o .deb e o pacote do Arch põem o programa.
+    const NO_PACOTE: &str = "/usr/bin/bifrost";
+    /// Só mexemos num atalho que nós mesmos gravamos.
+    const MARCA: &str = "X-Bifrost-Automatico=true";
+
+    pub fn instalar_atalho() -> std::io::Result<()> {
+        let var = |v: &str| std::env::var_os(v).filter(|v| !v.is_empty());
+        let Some(dados) = var("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| Some(PathBuf::from(var("HOME")?).join(".local/share")))
+        else {
+            return Ok(());
+        };
+        let sistema = var("XDG_DATA_DIRS").unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+        // O AppImage põe a própria pasta montada na lista: ela some quando ele fecha.
+        let montada = var("APPDIR").map(PathBuf::from);
+        let instalado = std::env::split_paths(&sistema)
+            .filter(|p| !montada.as_ref().is_some_and(|m| p.starts_with(m)))
+            .any(|p| p.join("applications/bifrost.desktop").exists());
+        let real = std::env::current_exe()?;
+        liberar_captura(&dados, &real)?;
+        let exe = var("APPIMAGE").map_or(real, PathBuf::from);
+        gravar(&dados, &exe, instalado)
+    }
+
+    /// O KWin só deixa listar e capturar telas sem o portal quem tem um `.desktop` que pede
+    /// isso e aponta para o executável **em uso**. No AppImage ele muda de lugar a cada vez
+    /// (`/tmp/.mount_…`), então este arquivo, fora do menu, acompanha.
+    pub fn liberar_captura(dados: &Path, real: &Path) -> std::io::Result<()> {
+        let f = dados.join("applications/bifrost-captura.desktop");
+        if real == Path::new(NO_PACOTE) {
+            // O `.desktop` do pacote já pede.
+            return match f.exists() {
+                true => std::fs::remove_file(&f),
+                false => Ok(()),
+            };
+        }
+        let chaves: String = DESKTOP
+            .split_inclusive('\n')
+            .filter(|l| l.starts_with("X-KDE-"))
+            .collect();
+        let novo = format!(
+            "[Desktop Entry]\nType=Application\nName=Bifröst\nIcon=bifrost\nNoDisplay=true\n\
+             Exec={}\n{MARCA}\n{chaves}",
+            citar(real)
+        );
+        if std::fs::read_to_string(&f).is_ok_and(|t| t == novo) {
+            return Ok(());
+        }
+        std::fs::create_dir_all(dados.join("applications"))?;
+        std::fs::write(&f, novo)
+    }
+
+    pub fn gravar(dados: &Path, exe: &Path, instalado: bool) -> std::io::Result<()> {
+        let atalho = dados.join("applications/bifrost.desktop");
+        let atual = std::fs::read_to_string(&atalho).ok();
+        if atual.as_ref().is_some_and(|t| !t.contains(MARCA)) {
+            return Ok(());
+        }
+        if instalado {
+            // O pacote do sistema chegou depois: o nosso esconderia o dele.
+            return match atual {
+                Some(_) => std::fs::remove_file(&atalho),
+                None => Ok(()),
+            };
+        }
+        let novo = DESKTOP.replace(
+            &format!("Exec={NO_PACOTE}\n"),
+            &format!("Exec={}\n{MARCA}\n", citar(exe)),
+        );
+        if atual.as_deref() == Some(novo.as_str()) {
+            return Ok(());
+        }
+        let icones = dados.join("icons/hicolor");
+        for (pasta, nome, bytes) in [
+            ("128x128/apps", "bifrost.png", PNG),
+            ("scalable/apps", "bifrost.svg", SVG),
+        ] {
+            let p = icones.join(pasta);
+            std::fs::create_dir_all(&p)?;
+            std::fs::write(p.join(nome), bytes)?;
+        }
+        std::fs::create_dir_all(dados.join("applications"))?;
+        std::fs::write(&atalho, novo)?;
+        log::info!("atalho: gravado em {}", atalho.display());
+        Ok(())
+    }
+
+    /// O caminho entre aspas, como o `Exec=` do padrão pede (espaços, `%`, `$`…).
+    fn citar(p: &Path) -> String {
+        let mut s = String::from("\"");
+        for c in p.to_string_lossy().chars() {
+            match c {
+                // escapado duas vezes: pelo valor do arquivo e pelas aspas
+                '\\' => s.push_str("\\\\\\\\"),
+                '"' | '`' | '$' => {
+                    s.push_str("\\\\");
+                    s.push(c);
+                }
+                '%' => s.push_str("%%"),
+                _ => s.push(c),
+            }
+        }
+        s.push('"');
+        s
+    }
+
+    #[cfg(test)]
+    mod testes {
+        use super::*;
+
+        #[test]
+        fn atalho_do_usuario() {
+            let d = std::env::temp_dir().join(format!("bifrost-atalho-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            let f = d.join("applications/bifrost.desktop");
+
+            gravar(&d, Path::new("/opt/meu app/bifrost"), false).unwrap();
+            let t = std::fs::read_to_string(&f).unwrap();
+            assert!(t.contains("Exec=\"/opt/meu app/bifrost\"\n"), "{t}");
+            assert!(d.join("icons/hicolor/scalable/apps/bifrost.svg").exists());
+
+            let c = d.join("applications/bifrost-captura.desktop");
+            liberar_captura(&d, Path::new("/tmp/.mount_x/usr/bin/bifrost")).unwrap();
+            let t = std::fs::read_to_string(&c).unwrap();
+            assert!(
+                t.contains("Exec=\"/tmp/.mount_x/usr/bin/bifrost\"\n"),
+                "{t}"
+            );
+            assert!(t.contains("\nX-KDE-Wayland-Interfaces=org_kde"), "{t}");
+            assert!(
+                t.contains("\nX-KDE-DBUS-Restricted-Interfaces=org.kde"),
+                "{t}"
+            );
+            liberar_captura(&d, Path::new(NO_PACOTE)).unwrap();
+            assert!(!c.exists());
+
+            // mudou de lugar: acompanha
+            gravar(&d, Path::new("/novo/100%$"), false).unwrap();
+            let t = std::fs::read_to_string(&f).unwrap();
+            assert!(t.contains("Exec=\"/novo/100%%\\\\$\"\n"), "{t}");
+
+            // o pacote do sistema foi instalado: o nosso sai
+            gravar(&d, Path::new("/novo/bifrost"), true).unwrap();
+            assert!(!f.exists());
+
+            // o que a pessoa fez à mão fica
+            std::fs::write(&f, "[Desktop Entry]\n").unwrap();
+            gravar(&d, Path::new("/novo/bifrost"), false).unwrap();
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), "[Desktop Entry]\n");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}

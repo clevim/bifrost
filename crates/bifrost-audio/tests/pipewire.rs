@@ -448,6 +448,9 @@ impl Muitos {
             .stderr(Stdio::null())
             .spawn()
             .expect("gst-launch-1.0");
+        // Antes de qualquer `assert!`: se ele falhar, o Drop mata o processo. Sem isso, os
+        // 80 fluxos ficavam presos no PipeWire de quem rodou o teste.
+        let este = Self { filho };
         let fim = Instant::now() + Duration::from_secs(10);
         loop {
             let d = pw_dump();
@@ -463,7 +466,7 @@ impl Muitos {
             assert!(Instant::now() < fim, "só {nos} de {n} programas apareceram");
             std::thread::sleep(Duration::from_millis(200));
         }
-        Self { filho }
+        este
     }
 }
 

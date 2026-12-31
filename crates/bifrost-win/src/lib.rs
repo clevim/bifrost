@@ -44,12 +44,16 @@ mod com;
 #[cfg(windows)]
 mod gpu;
 #[cfg(windows)]
+mod icone;
+#[cfg(windows)]
+mod miniatura;
+#[cfg(windows)]
 mod tela;
 
 #[cfg(windows)]
 pub use audio::{
-    listar_programas_com_audio, nome_do_processo, pid_por_nome, CapturaAudio, ModoAudio,
-    ProgramaComAudio,
+    listar_processos, listar_programas_com_audio, nome_do_processo, pid_por_nome, CapturaAudio,
+    ModoAudio, ProgramaComAudio,
 };
 #[cfg(windows)]
 pub use codificador::{Codificador, ConfigCodificador, PerfilH264, TipoEncoder};
@@ -59,6 +63,10 @@ pub use com::{agora_100ns, agora_ns, garantir_mta, Erro, Resultado};
 pub use fila::Recebido;
 #[cfg(windows)]
 pub use gpu::Gpu;
+#[cfg(windows)]
+pub use icone::{icone_da_janela, sem_animacoes};
+#[cfg(windows)]
+pub use miniatura::{miniatura, Miniatura};
 #[cfg(windows)]
 pub use montador::{BlocoPcm, CANAIS, DURACAO_BLOCO_100NS, QUADROS_POR_BLOCO, TAXA};
 #[cfg(windows)]

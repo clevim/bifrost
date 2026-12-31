@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use bifrost_core::proto::{DoCliente, DoServidor, Papel, Rota};
 use bifrost_server::access::{Identidade, SemVerificacao};
-use bifrost_server::config::ConfigSinal;
+use bifrost_server::config::{ConfigRepasse, ConfigSinal};
 use comum::{entrar, entrar_msg, Cliente, Recebido, Servidor};
 
 fn dono() -> Identidade {
@@ -307,10 +307,10 @@ async fn rotas_quatro_diretos_e_repasse() {
     let m = vs[0]
         .esperar(|m| matches!(m, DoServidor::RotaDe { emissor, .. } if *emissor == id_e2))
         .await;
-    assert!(matches!(m, DoServidor::RotaDe { emissor, rota: Rota::Direto, .. } if emissor == id_e2));
-    let filhos_e2 = e2
-        .esperar(|m| matches!(m, DoServidor::Filhos { .. }))
-        .await;
+    assert!(
+        matches!(m, DoServidor::RotaDe { emissor, rota: Rota::Direto, .. } if emissor == id_e2)
+    );
+    let filhos_e2 = e2.esperar(|m| matches!(m, DoServidor::Filhos { .. })).await;
     assert!(matches!(filhos_e2, DoServidor::Filhos { filhos } if filhos.len() == 4));
     s.parar().await;
 }
@@ -364,9 +364,7 @@ async fn varios_emissores_na_mesma_sala() {
     // Cada emissor tem o espectador como filho.
     for e in [&mut a, &mut b] {
         let f = e.drenar(Duration::from_millis(300)).await;
-        assert!(f.contains(&DoServidor::Filhos {
-            filhos: vec![id_v]
-        }));
+        assert!(f.contains(&DoServidor::Filhos { filhos: vec![id_v] }));
     }
     // Terceiro emissor passa do limite configurado.
     let mut c = Cliente::conectar(s.addr, None).await;
@@ -593,6 +591,55 @@ async fn sala_apagada_derruba_e_invalida_convites() {
         DoServidor::Recusado { .. }
     ));
     assert_eq!(s.estado.numero_de_salas(), 0);
+    s.parar().await;
+}
+
+/// O direto que não conecta (o espectador refaz a oferta) vira repasse na terceira.
+#[tokio::test]
+async fn direto_que_nao_conecta_vai_para_o_repasse() {
+    let (repasse, _laco) = bifrost_server::repasse::Repasse::iniciar(ConfigRepasse {
+        escuta: "127.0.0.1:0".parse().unwrap(),
+        stun: None,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let s = Servidor::subir(
+        ConfigSinal::default(),
+        Arc::new(SemVerificacao),
+        Some(repasse),
+    )
+    .await;
+    let sala = s.estado.criar_sala(&dono()).unwrap();
+    let (id, convite) = (&sala.sala, &sala.convite_emissor);
+    let mut e = entrar(s.addr, None, id, convite, Papel::Emissor, "e").await;
+    let eid = e.id.unwrap();
+    let convite = &sala.convite_espectador;
+    let mut v = entrar(s.addr, None, id, convite, Papel::Espectador, "v").await;
+    let vid = v.id.unwrap();
+    for _ in 0..3 {
+        v.mandar(&DoCliente::Sdp {
+            para: Some(eid),
+            sdp: "x".into(),
+        })
+        .await;
+    }
+    v.esperar(
+        |m| matches!(m, DoServidor::RotaDe { emissor, rota: Rota::Repasse, .. } if *emissor == eid),
+    )
+    .await;
+    // O emissor recebe só as duas primeiras, perde o filho direto e é chamado ao repasse.
+    let msgs = e.drenar(Duration::from_millis(500)).await;
+    let ofertas = msgs
+        .iter()
+        .filter(|m| matches!(m, DoServidor::Sdp { de, .. } if *de == Some(vid)))
+        .count();
+    assert_eq!(ofertas, 2);
+    assert!(msgs.contains(&DoServidor::Filhos { filhos: vec![] }));
+    assert!(msgs.contains(&DoServidor::Rota {
+        rota: Rota::Repasse,
+        reserva: None
+    }));
     s.parar().await;
 }
 

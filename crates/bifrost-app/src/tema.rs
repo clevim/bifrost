@@ -5,7 +5,7 @@
 
 use iced::border::{self, Border};
 use iced::widget::{button, container, scrollable, slider, text_input};
-use iced::{Background, Color, Font, Shadow, Theme, Vector, color};
+use iced::{color, Background, Color, Font, Shadow, Theme, Vector};
 
 pub const CEU: Color = color!(0x121829);
 pub const CHAO: Color = color!(0x0d1220);
@@ -254,6 +254,36 @@ pub fn painel_flutuante(_: &Theme) -> container::Style {
             blur_radius: 40.0,
         },
         ..Default::default()
+    }
+}
+
+/// Escurece a sala atrás de uma janela modal.
+pub fn veu(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(alfa(CHAO, 0.72).into()),
+        ..Default::default()
+    }
+}
+
+pub fn fundo_miniatura(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(CHAO.into()),
+        border: border::rounded(6.0),
+        ..Default::default()
+    }
+}
+
+/// Cartão clicável (seletor de telas).
+pub fn botao_cartao(_: &Theme, status: button::Status) -> button::Style {
+    let ativo = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        background: Some(if ativo { SELECIONADO } else { SUP }.into()),
+        text_color: GEADA,
+        border: border::rounded(RAIO)
+            .color(if ativo { FOCO } else { LINHA })
+            .width(1.0),
+        shadow: Shadow::default(),
+        snap: true,
     }
 }
 

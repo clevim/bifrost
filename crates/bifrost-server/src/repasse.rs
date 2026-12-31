@@ -151,9 +151,18 @@ fn endereco_host(local: SocketAddr, anunciado: Option<IpAddr>) -> io::Result<Soc
     Ok(SocketAddr::new(s.local_addr()?.ip(), local.port()))
 }
 
+/// O valor de `a=fingerprint:` do SDP.
+fn impressao_digital(sdp: &str) -> Option<String> {
+    sdp.lines()
+        .find_map(|l| l.trim().strip_prefix("a=fingerprint:"))
+        .map(str::to_ascii_lowercase)
+}
+
 /// Um participante no repasse.
 struct Cliente {
     peer: PeerId,
+    /// Impressão digital do certificado DTLS da oferta (identifica a conexão).
+    digital: Option<String>,
     sala: String,
     papel: Papel,
     rtc: Rtc,
@@ -586,6 +595,17 @@ impl Laco {
             }
         };
 
+        // Certificado novo = conexão nova (quem refaz a oferta cria outro `Rtc`): não dá
+        // para renegociar no antigo, que sai para dar lugar.
+        let digital = impressao_digital(&sdp);
+        self.clientes.retain_mut(|c| {
+            let fica = c.peer != peer || c.digital == digital;
+            if !fica {
+                c.rtc.disconnect();
+            }
+            fica
+        });
+
         // Renegociação de quem já está aqui.
         if let Some(c) = self.clientes.iter_mut().find(|c| c.peer == peer) {
             if c.sala != sala || c.papel != papel {
@@ -644,6 +664,7 @@ impl Laco {
         };
         let c = Cliente {
             peer,
+            digital,
             sala,
             papel,
             rtc,

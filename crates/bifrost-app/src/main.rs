@@ -17,6 +17,7 @@ mod motor;
 mod movimento;
 mod particulas;
 mod sala;
+mod sistema;
 mod tema;
 mod ui;
 mod video;
@@ -47,6 +48,8 @@ const FONTES: [&[u8]; 4] = [
 const ICONE_PNG: &[u8] = include_bytes!("../../../assets/favicon.png");
 
 fn main() -> iced::Result {
+    // Antes de qualquer thread e do GStreamer: mexe no ambiente do processo.
+    sistema::preparar();
     env_logger::Builder::from_env(
         env_logger::Env::default()
             // iced_winit em info despeja os atributos da janela, com os bytes do ícone
@@ -56,6 +59,7 @@ fn main() -> iced::Result {
             ),
     )
     .init();
+    sistema::instalar_atalho();
     iced::daemon(App::novo, App::update, App::view)
         .title(App::titulo)
         .theme(|_: &App, _| tema::tema())
@@ -149,6 +153,10 @@ pub enum Message {
     Compartilhar(Fonte),
     PararCompartilhar(Fonte),
     AlternarCompartilhar(Fonte),
+    Telas(Result<Vec<motor::OpcaoTela>, String>),
+    Miniatura(motor::AlvoTela, Option<iced::widget::image::Handle>),
+    EscolherTela(motor::AlvoTela),
+    FecharTelas,
     /// Ver ou esconder o seu tile (sua tela / sua câmera).
     VerPropria(Fonte, bool),
     AlternarPropria(Fonte),
@@ -386,7 +394,7 @@ impl App {
                 }
                 Task::none()
             }
-            Message::JanelaAberta(_) => Task::none(),
+            Message::JanelaAberta(id) => sistema::icone_da_barra(id),
             Message::Janela(id, e) => {
                 if id != self.janela {
                     // Janela destacada (pop-out): fechar no X reacopla na janela principal
@@ -431,6 +439,9 @@ impl App {
             }
             Message::Esc => {
                 if let Tela::Sala(s) = &mut self.tela {
+                    if s.telas.take().is_some() {
+                        return Task::none();
+                    }
                     if s.cheia.take().is_some() {
                         return window::set_mode(self.janela, window::Mode::Windowed);
                     }
@@ -948,6 +959,40 @@ impl App {
                 }
             }
             Message::Compartilhar(fonte) => self.iniciar_fonte(fonte),
+            // Sem lista (fora do KDE, no Linux): quem pergunta é o portal do sistema.
+            Message::Telas(Ok(v)) if v.is_empty() => {
+                self.transmitir(Fonte::Tela, None);
+                Task::none()
+            }
+            Message::Telas(Ok(v)) => {
+                let fotos = Task::batch(v.iter().map(|o| {
+                    let alvo = o.alvo.clone();
+                    Task::perform(motor::miniatura(alvo.clone()), move |m| {
+                        Message::Miniatura(alvo.clone(), m)
+                    })
+                }));
+                s.telas = Some(v);
+                fotos
+            }
+            Message::Telas(Err(e)) => {
+                self.avisar(&e);
+                Task::none()
+            }
+            Message::Miniatura(alvo, m) => {
+                if let Some(o) = s.telas.iter_mut().flatten().find(|o| o.alvo == alvo) {
+                    o.miniatura = m;
+                }
+                Task::none()
+            }
+            Message::EscolherTela(alvo) => {
+                s.telas = None;
+                self.transmitir(Fonte::Tela, Some(alvo));
+                Task::none()
+            }
+            Message::FecharTelas => {
+                s.telas = None;
+                Task::none()
+            }
             Message::PararCompartilhar(fonte) => {
                 if s.eu.canal(fonte).ativo() {
                     s.eu.canal_mut(fonte).estado = EstadoEu::Parando;
@@ -1311,7 +1356,6 @@ impl App {
     }
 
     fn iniciar_fonte(&mut self, fonte: Fonte) -> Task<Message> {
-        let cfg_tx = &self.cfg.transmissao;
         let Tela::Sala(s) = &mut self.tela else {
             return Task::none();
         };
@@ -1327,18 +1371,33 @@ impl App {
             self.avisar(
                 "Este convite só deixa assistir. Para transmitir, crie a sua sala ou peça um convite de emissor.",
             );
-        } else if s.eu.canal(fonte).estado == EstadoEu::Fora {
+        } else if s.eu.canal(fonte).estado != EstadoEu::Fora {
+            // já está abrindo ou no ar
+        } else if fonte == Fonte::Tela && !motor::fonte_de_teste() {
+            return Task::perform(motor::listar_telas(), Message::Telas);
+        } else {
+            self.transmitir(fonte, None);
+        }
+        Task::none()
+    }
+
+    fn transmitir(&mut self, fonte: Fonte, alvo: Option<motor::AlvoTela>) {
+        let cfg_tx = &self.cfg.transmissao;
+        let Tela::Sala(s) = &mut self.tela else {
+            return;
+        };
+        if s.eu.canal(fonte).estado == EstadoEu::Fora {
             s.eu.canal_mut(fonte).estado = EstadoEu::Abrindo("Abrindo…");
             s.eu.canal_mut(fonte).erro = None;
             s.motor.enviar(Comando::Transmitir(PedidoTransmissao {
                 fonte,
+                alvo,
                 conteudo: cfg_tx.conteudo,
                 qualidade: cfg_tx.qualidade,
                 programas: cfg_tx.programas.clone(),
                 silenciado: cfg_tx.silenciado,
             }));
         }
-        Task::none()
     }
 
     fn view(&self, id: window::Id) -> Element<'_, Message> {

@@ -11,9 +11,13 @@ path = "src/main.rs"
 
 [dependencies]
 bifrost-fx = { path = "../bifrost-fx" }
+bifrost-core.workspace = true
+bifrost-media.workspace = true
+bifrost-audio.workspace = true
+bifrost-sinal = { path = "../bifrost-sinal" }
 # tokio: as tarefas do iced rodam no runtime do tokio, onde a sinalização vive.
-# canvas: logo animada e grafo; svg: ícones; advanced: widget próprio do vídeo.
-iced = { version = "0.14", features = ["tokio", "canvas", "svg", "advanced"] }
+# canvas: logo animada e grafo; svg: ícones; image: miniaturas das telas; advanced: widget próprio do vídeo.
+iced = { version = "0.14", features = ["tokio", "canvas", "svg", "image-without-codecs", "advanced"] }
 bytemuck = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
 futures = "0.3"
@@ -27,14 +31,14 @@ serde_json = "1"
 png = "0.18"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-bifrost-core.workspace = true
-bifrost-media.workspace = true
-bifrost-audio.workspace = true
 bifrost-capture.workspace = true
-bifrost-sinal = { path = "../bifrost-sinal" }
 
 [target.'cfg(windows)'.dependencies]
 bifrost-win = { path = "../bifrost-win" }
+
+[build-dependencies]
+# O ícone dentro do Bifrost.exe (não faz nada fora do Windows).
+embed-resource = "3"
 
 [dev-dependencies]
 # Só para conferir a logo vetorial contra o PNG (exemplo `comparar_logo`).

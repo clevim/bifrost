@@ -4,18 +4,18 @@
 use std::time::Instant;
 
 use iced::widget::{
-    Id, button, canvas, column, container, responsive, row, scrollable, shader, slider, space,
-    stack, svg, text, text_input, tooltip,
+    button, canvas, center, column, container, image, mouse_area, opaque, responsive, row,
+    scrollable, shader, slider, space, stack, svg, text, text_input, tooltip, Id,
 };
-use iced::{Alignment, Color, Element, Fill, Padding, Size, window};
+use iced::{window, Alignment, Color, Element, Fill, Padding, Size};
 
-use crate::config::{Conteudo, QUALIDADES_FIXAS, Qualidade};
+use crate::config::{Conteudo, Qualidade, QUALIDADES_FIXAS};
 use crate::enfeites::{self, Faixa, Varredura, Vu};
 use crate::grafo::{self, EstadoRadial, Grafo};
 use crate::logo::{Logo, LogoCanvas};
-use crate::motor::{self, Fonte, VistaPropria};
+use crate::motor::{self, AlvoTela, Fonte, OpcaoTela, VistaPropria};
 use crate::sala::{self, AlvoTile, Conexao, EstadoEu, EstadoTile, JanelaSolta, Sala, Tile};
-use crate::{App, Entrada, Message, Tela, icones, movimento, particulas, tema, video};
+use crate::{icones, movimento, particulas, tema, video, App, Entrada, Message, Tela};
 
 pub const ID_NOME: &str = "editar-nome";
 
@@ -340,19 +340,17 @@ fn entrada<'a>(app: &'a App, e: &'a Entrada) -> El<'a> {
     } else {
         "Cloudflare Access: service token definido"
     };
-    let mut access = column![
-        button(
-            row![
-                chevron(e.mostrar_access),
-                text(access_titulo).size(13).color(tema::APAGADO)
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center)
-        )
-        .padding(0)
-        .style(tema::botao_titulo)
-        .on_press(Message::MostrarAccess)
-    ]
+    let mut access = column![button(
+        row![
+            chevron(e.mostrar_access),
+            text(access_titulo).size(13).color(tema::APAGADO)
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+    )
+    .padding(0)
+    .style(tema::botao_titulo)
+    .on_press(Message::MostrarAccess)]
     .spacing(10);
     if e.mostrar_access {
         access = access.push(campo(
@@ -454,13 +452,16 @@ fn tela_sala<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
         camadas = camadas.push(painel);
     }
 
-    column![
+    let sala = column![
         cabecalho(app, s),
         faixa(app, s),
         aviso,
         container(camadas).width(Fill).height(Fill),
-    ]
-    .into()
+    ];
+    // Sempre um `stack!`: assim abrir o seletor não recria o palco e o grafo.
+    stack![sala]
+        .push(s.telas.as_deref().map(seletor_de_telas))
+        .into()
 }
 
 fn medidas_texto(s: &Sala) -> (String, Color) {
@@ -675,7 +676,8 @@ fn painel_ajustes<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
                 .then_some(Message::Compartilhar(Fonte::Camera)),
         ),
     };
-    secao_tx = secao_tx.push(btn_tela).push(btn_cam);
+    secao_tx = secao_tx.push(btn_tela);
+    secao_tx = secao_tx.push(btn_cam);
 
     // Prévia própria (só para você): olho aberto/fechado + Tela / Câmera
     if no_ar_tela || no_ar_cam {
@@ -892,6 +894,98 @@ fn painel_ajustes<'a>(app: &'a App, s: &'a Sala) -> El<'a> {
         .height(Fill)
         .style(tema::painel_flutuante)
         .into()
+}
+
+/// A janela "Compartilhar tela": monitores e janelas, com miniatura.
+fn seletor_de_telas(opcoes: &[OpcaoTela]) -> El<'_> {
+    let (monitores, janelas): (Vec<_>, Vec<_>) = opcoes
+        .iter()
+        .partition(|o| matches!(o.alvo, AlvoTela::Monitor(_)));
+    let mut corpo = column![secao_de_telas("Telas", monitores)].spacing(16);
+    if !janelas.is_empty() {
+        corpo = corpo.push(secao_de_telas("Janelas", janelas));
+    }
+    let painel = container(
+        column![
+            row![
+                text("Compartilhar tela").size(17).font(tema::FONTE_700),
+                space::horizontal(),
+                botao_icone(&icones::X, "Fechar (Esc)", false, Message::FecharTelas),
+            ]
+            .align_y(Alignment::Center),
+            scrollable(container(corpo).padding(Padding::ZERO.right(12))).style(tema::rolagem),
+        ]
+        .spacing(12),
+    )
+    .padding(18)
+    .max_width(800)
+    .style(tema::painel_flutuante);
+    // Clicar fora fecha; dentro, não.
+    opaque(
+        mouse_area(center(opaque(painel)).padding(20).style(tema::veu))
+            .on_press(Message::FecharTelas),
+    )
+}
+
+fn secao_de_telas<'a>(titulo: &'a str, v: Vec<&'a OpcaoTela>) -> El<'a> {
+    column![
+        rotulo(titulo),
+        iced::widget::Grid::with_children(v.into_iter().map(cartao_de_tela))
+            .fluid(250)
+            .spacing(10)
+            .height(iced::widget::grid::aspect_ratio(230, 182)),
+    ]
+    .spacing(8)
+    .into()
+}
+
+fn cartao_de_tela(o: &OpcaoTela) -> El<'_> {
+    let monitor = matches!(o.alvo, AlvoTela::Monitor(_));
+    let foto: El = match &o.miniatura {
+        Some(h) => image(h.clone()).width(Fill).height(Fill).into(),
+        None => icone(
+            if monitor {
+                &icones::TELA
+            } else {
+                &icones::SOLTAR
+            },
+            26.0,
+            tema::BORDA_HOVER,
+        ),
+    };
+    let cor = if o.minimizada {
+        tema::APAGADO
+    } else {
+        tema::GEADA
+    };
+    button(
+        column![
+            container(foto)
+                .center(Fill)
+                .clip(true)
+                .style(tema::fundo_miniatura),
+            column![
+                text(o.rotulo.as_str())
+                    .size(13)
+                    .font(tema::FONTE_600)
+                    .color(cor)
+                    .wrapping(text::Wrapping::None),
+                text(o.detalhe.as_str())
+                    .size(11.5)
+                    .color(tema::APAGADO)
+                    .wrapping(text::Wrapping::None),
+            ]
+            .width(Fill)
+            .clip(true),
+        ]
+        .spacing(7),
+    )
+    .width(Fill)
+    .height(Fill)
+    .padding(8)
+    .style(tema::botao_cartao)
+    .on_press_maybe((!o.minimizada).then(|| Message::EscolherTela(o.alvo.clone())))
+    .into()
 }
 
 fn programas<'a>(app: &'a App, s: &'a Sala) -> El<'a> {

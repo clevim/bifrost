@@ -352,7 +352,10 @@ fn laco(
             Err(e)
                 if matches!(
                     e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        // Aviso de porta inacessível no Windows.
+                        | std::io::ErrorKind::ConnectionReset
                 ) => {}
             Err(e) => return Err(e.into()),
         }

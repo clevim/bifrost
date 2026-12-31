@@ -63,7 +63,10 @@ async fn pagina_servida_com_csp() {
     ] {
         let (st, cab, _) = get(a, arquivo, "").await;
         assert_eq!(st, 200, "{arquivo}");
-        assert!(cab.contains(&format!("content-type: {tipo}")), "{arquivo}: {cab}");
+        assert!(
+            cab.contains(&format!("content-type: {tipo}")),
+            "{arquivo}: {cab}"
+        );
         assert!(cab.contains("font-src 'self'"));
     }
     let (_, _, html) = get(a, "/", "").await;

@@ -85,9 +85,8 @@ pub fn linear(inicio: Instant, agora: Instant, duracao: f32) -> f32 {
 }
 
 /// O sistema pede menos movimento? Linux: `AnimationDurationFactor=0` no KDE ou
-/// `enable-animations=false` no GNOME; qualquer sistema: `BIFROST_MENOS_MOVIMENTO=1`.
-/// (No Windows o app ainda não consulta o "Mostrar animações" do sistema: use a variável
-/// ou `reduzir_movimento = true` no config.toml.)
+/// `enable-animations=false` no GNOME; Windows: "Efeitos de animação" desligado; qualquer
+/// sistema: `BIFROST_MENOS_MOVIMENTO=1`.
 pub fn sistema_pede_menos_movimento() -> bool {
     if let Ok(v) = std::env::var("BIFROST_MENOS_MOVIMENTO") {
         return !matches!(v.trim(), "" | "0" | "false" | "nao" | "não");
@@ -95,6 +94,12 @@ pub fn sistema_pede_menos_movimento() -> bool {
     #[cfg(target_os = "linux")]
     {
         if kde_sem_animacao() || gnome_sem_animacao() {
+            return true;
+        }
+    }
+    #[cfg(windows)]
+    {
+        if bifrost_win::sem_animacoes() {
             return true;
         }
     }
